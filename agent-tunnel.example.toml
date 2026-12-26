@@ -1,0 +1,89 @@
+# Centralized configuration connecting the 3 self-contained agent-tunnel components:
+#   1. server/ — Headless multi-agent orchestrator daemon (desktop / GPU workstation)
+#   2. hook/   — Always-on Wake-on-LAN webhook (Raspberry Pi / LAN sentinel)
+#   3. client/ — Mobile/web PWA (served by server OR deployed standalone on any host)
+#
+# Copy to `agent-tunnel.toml` (gitignored) and fill in your host details.
+# Every component also supports standalone environment variable overrides when deployed independently.
+
+[network]
+# Full Tailscale user email injected in `Tailscale-User-Login` by `tailscale serve`.
+# Leave empty to accept any user on your private tailnet.
+tailnet_login = ""
+
+[server]
+host = "my-desktop"
+public_url = "https://my-desktop.your-tailnet.ts.net"
+lan_ip = "192.168.1.50"
+macs = ["aa:bb:cc:dd:ee:ff"]
+bind_host = "127.0.0.1"
+bind_port = 8443
+require_tailscale_header = true
+dev_local_bypass = false
+# Optional extra CORS origins when `client/` is deployed on a separate host/origin
+allowed_cors_origins = []
+# Agent CLI binaries (auto-discovered if omitted)
+agy_bin = "agy"
+codex_bin = "codex"
+ntfy_base_url = "http://127.0.0.1:2586"
+ntfy_topic = "agent-tunnel"
+registered_repos = []
+
+[llm]
+# Optional external OpenAI-compatible inference endpoint (llama.cpp, vLLM, Ollama, remote GPU box, etc.).
+# Set `enabled = false` or `base_url = ""` to run server/ with ZERO external LLM dependency.
+enabled = false
+base_url = ""
+api_key = ""
+model = "Qwen4-35B-A3B"
+context_limit = 1048576
+# Set `slot_isolation = true` when targeting llama.cpp --parallel 2 (pins Slot 0 UI vs Slot 1+ worker)
+slot_isolation = false
+slot0_enabled = true
+worker_slot_id = 1
+
+[server.power]
+auto_sleep_enabled = false
+idle_timeout_sec = 1800
+wake_grace_sec = 180
+approval_grace_sec = 900
+min_sleep_window_sec = 180
+rtc_lead_sec = 45
+vram_tmpfs_path = "/run/nvidia-vram"
+vram_tmpfs_size = "56G"
+vram_ram_headroom_gib = 8.0
+check_local_activity = true
+
+[hook]
+enabled = true
+# Optional SSH target for `./hook/deploy.sh` (e.g. "user@192.168.1.10" or "user@raspberrypi")
+ssh_target = "pi@raspberrypi"
+public_url = "https://raspberrypi.your-tailnet.ts.net/wake"
+bind_host = "127.0.0.1"
+bind_port = 8787
+tailscale_path = "/wake"
+broadcast_addrs = ["192.168.1.255", "255.255.255.255"]
+# Origins permitted by CORS (defaults to [server.public_url] plus client.public_url if set)
+allowed_origins = []
+# Optional shared secret checked via X-Wake-Token header in addition to Tailscale auth
+wake_token = ""
+
+[client]
+# Leave `server_url` empty when the built client is served by `server/` (same-origin).
+# Set to `server.public_url` when deploying `client/` standalone on a different host/origin!
+server_url = ""
+# Public URL where standalone `client/` is hosted (added to server & hook CORS allowlists if set)
+public_url = ""
+# Defaults to `hook.public_url` when omitted
+wake_url = ""
+# Optional remote static deploy target for `./client/deploy.sh` (e.g. "user@webhost:/var/www/agent-tunnel")
+deploy_target = ""
+
+# Optional custom ACP-compatible agent providers (zero Python code required).
+# Uncomment and customize to register any ACP CLI alongside built-ins (`agy`, `codex`, `opencode`):
+# [agents.gemini]
+# display_name = "Gemini CLI"
+# command = ["gemini", "acp"]
+# yolo_args = ["--yolo"]
+# local_gpu = false
+# accent = "sky"

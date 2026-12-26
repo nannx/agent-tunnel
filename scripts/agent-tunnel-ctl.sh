@@ -1,0 +1,633 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Centralized, transactional installer, uninstaller, and controller for agent-tunnel.
+# All mutable state lives strictly inside <REPO_ROOT>/.state/.
+# Every external integration (systemd unit symlink, CLI shim symlink, tailscale serve)
+# is recorded in <REPO_ROOT>/.state/install-manifest.json and rolled back atomically
+# on install error or removed cleanly on uninstall.
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+STATE_DIR="${AGENT_TUNNEL_HOME:-$REPO_ROOT/.state}"
+MANIFEST_PATH="$STATE_DIR/install-manifest.json"
+UNIT_NAME="agent-tunnel.service"
+NTFY_UNIT_NAME="agent-tunnel-ntfy.service"
+LLAMA_UNIT_NAME="agent-tunnel-llama.service"
+
+DEFAULT_SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+DEFAULT_BIN_DIR="$HOME/.local/bin"
+
+log()  { printf '[agent-tunnel] %s\n' "$*"; }
+warn() { printf '[agent-tunnel] WARN: %s\n' "$*" >&2; }
+err()  { printf '[agent-tunnel] ERROR: %s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------------------
+# Transactional Rollback Stack (LIFO) for Atomic Installation
+# ---------------------------------------------------------------------------
+ROLLBACK_STACK=()
+INSTALL_IN_PROGRESS=0
+STAGING_DIR=""
+
+push_rollback() {
+  ROLLBACK_STACK+=("$1")
+}
+
+run_rollback() {
+  local exit_code=$?
+  if [[ "$INSTALL_IN_PROGRESS" -eq 0 ]]; then
+    return
+  fi
+  INSTALL_IN_PROGRESS=0
+  err "Installation failed (exit $exit_code) — rolling back all changes atomically..."
+  local i
+  for (( i=${#ROLLBACK_STACK[@]}-1; i>=0; i-- )); do
+    eval "${ROLLBACK_STACK[$i]}" || true
+  done
+  if [[ -n "$STAGING_DIR" && -d "$STAGING_DIR" ]]; then
+    rm -rf "$STAGING_DIR" || true
+  fi
+  err "Rollback complete. Host system restored cleanly."
+  exit "$exit_code"
+}
+
+canon_path() {
+  readlink -m "$1" 2>/dev/null || printf '%s' "$1"
+}
+
+should_use_systemctl() {
+  local systemd_dir="$1"
+  local no_systemctl="$2"
+  [[ "$no_systemctl" -eq 0 ]] || return 1
+  [[ "${AGENT_TUNNEL_SKIP_SYSTEMCTL:-0}" != "1" ]] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  # Never touch the host's live `systemctl --user` daemon when targeting a custom/isolated --systemd-dir
+  [[ "$(canon_path "$systemd_dir")" == "$(canon_path "$DEFAULT_SYSTEMD_DIR")" ]] || return 1
+  return 0
+}
+
+unit_belongs_to_state() {
+  local systemd_dir="$1"
+  local unit_name="$2"
+  local link_path="$systemd_dir/$unit_name"
+  local canon_state
+  canon_state="$(canon_path "$STATE_DIR")"
+  if [[ -L "$link_path" ]]; then
+    local target
+    target="$(canon_path "$link_path")"
+    [[ "$target" == "$canon_state"/* ]] && return 0
+    return 1
+  fi
+  # If symlink is absent, only control the unit when operating on the repo's default .state directory
+  [[ "$canon_state" == "$(canon_path "$REPO_ROOT/.state")" ]]
+}
+
+safe_unlink_owned_symlink() {
+  local link_path="$1"
+  if [[ -L "$link_path" ]]; then
+    local target canon_state canon_default_state
+    target="$(readlink -f "$link_path" 2>/dev/null || readlink "$link_path" 2>/dev/null || true)"
+    canon_state="$(canon_path "$STATE_DIR")"
+    canon_default_state="$(canon_path "$REPO_ROOT/.state")"
+    case "$target" in
+      "$canon_state"/*|"$STATE_DIR"/*|"$REPO_ROOT/scripts/agent-tunnel-ctl.sh")
+        rm -f "$link_path"
+        log "Removed symlink: $link_path"
+        ;;
+      "$REPO_ROOT"/*)
+        if [[ "$canon_state" == "$canon_default_state" ]]; then
+          rm -f "$link_path"
+          log "Removed symlink: $link_path"
+        else
+          warn "Skipped $link_path (belongs to different state dir -> $target)"
+        fi
+        ;;
+      *)
+        warn "Skipped $link_path (points outside $REPO_ROOT -> $target)"
+        ;;
+    esac
+  fi
+}
+
+atomic_symlink() {
+  local target="$1"
+  local link_path="$2"
+  mkdir -p "$(dirname "$link_path")"
+  local tmp_link="${link_path}.tmp.$$"
+  ln -sfn "$target" "$tmp_link"
+  mv -Tf "$tmp_link" "$link_path"
+}
+
+# ---------------------------------------------------------------------------
+# INSTALL (Atomic All-or-Nothing)
+# ---------------------------------------------------------------------------
+cmd_install() {
+  local systemd_dir="$DEFAULT_SYSTEMD_DIR"
+  local bin_dir="$DEFAULT_BIN_DIR"
+  local skip_deps=0
+  local skip_client=0
+  local skip_systemd=0
+  local skip_bin=0
+  local no_systemctl=0
+  local enable_service=0
+  local enable_tailscale=0
+  local with_local_llama=0
+  local bind_port="${AGENT_TUNNEL_BIND_PORT:-8443}"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --systemd-dir) systemd_dir="$2"; shift 2 ;;
+      --bin-dir) bin_dir="$2"; shift 2 ;;
+      --port) bind_port="$2"; shift 2 ;;
+      --skip-deps) skip_deps=1; shift ;;
+      --skip-client|--skip-pwa) skip_client=1; shift ;;
+      --skip-systemd) skip_systemd=1; shift ;;
+      --skip-bin) skip_bin=1; shift ;;
+      --no-systemctl) no_systemctl=1; shift ;;
+      --enable-service) enable_service=1; shift ;;
+      --enable-tailscale) enable_tailscale=1; shift ;;
+      --with-local-llama) with_local_llama=1; shift ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: ./install.sh [OPTIONS]
+  --systemd-dir <DIR>   Override systemd user unit dir (default: ~/.config/systemd/user)
+  --bin-dir <DIR>       Override CLI shim dir (default: ~/.local/bin)
+  --port <PORT>         Loopback gateway port (default: 8443)
+  --skip-deps           Skip `uv sync` (use existing .venv)
+  --skip-client         Skip `client/` build (`--skip-pwa` alias also accepted)
+  --skip-systemd        Skip creating systemd user unit symlink
+  --skip-bin            Skip creating ~/.local/bin/agent-tunnel CLI symlink
+  --enable-service      Run `systemctl --user enable --now agent-tunnel.service`
+  --enable-tailscale    Run `tailscale serve --bg <PORT>`
+  --with-local-llama    Also manage optional local companion agent-tunnel-llama.service
+EOF
+        return 0
+        ;;
+      *) err "Unknown install option: $1"; return 2 ;;
+    esac
+  done
+
+  # Pre-flight validation BEFORE mutating anything
+  command -v python3 >/dev/null 2>&1 || { err "python3 is required"; return 1; }
+  command -v git >/dev/null 2>&1 || { err "git is required"; return 1; }
+  local uv_bin
+  uv_bin="$(command -v uv || true)"
+  if [[ "$skip_deps" -eq 0 && -z "$uv_bin" ]]; then
+    err "uv is required (https://docs.astral.sh/uv/)"
+    return 1
+  fi
+  if [[ -z "$uv_bin" ]]; then
+    uv_bin="$HOME/.local/bin/uv"
+  fi
+
+  local state_existed=0
+  [[ -d "$STATE_DIR" ]] && state_existed=1
+
+  INSTALL_IN_PROGRESS=1
+  trap run_rollback EXIT INT TERM
+
+  mkdir -p "$STATE_DIR"
+  if [[ "$state_existed" -eq 0 ]]; then
+    push_rollback "rm -rf '$STATE_DIR'"
+  fi
+
+  STAGING_DIR="$STATE_DIR/.staging.$$"
+  mkdir -p "$STAGING_DIR" "$STATE_DIR/run" "$STATE_DIR/worktrees" "$STATE_DIR/scratch" "$STATE_DIR/artifacts" "$STATE_DIR/logs" "$STATE_DIR/systemd"
+
+  # Step 1: Python dependencies (localized inside <REPO_ROOT>/.venv)
+  if [[ "$skip_deps" -eq 0 ]]; then
+    log "Syncing Python environment in $REPO_ROOT/.venv ..."
+    uv --directory "$REPO_ROOT" sync --extra dev
+  fi
+
+  if [[ "${AGENT_TUNNEL_INSTALL_FAIL_AT:-}" == "after_deps" ]]; then
+    err "Injected failure at after_deps"
+    return 1
+  fi
+
+  # Step 2: Mobile Client bundle (localized inside <REPO_ROOT>/client/dist)
+  if [[ "$skip_client" -eq 0 ]]; then
+    if command -v npm >/dev/null 2>&1; then
+      log "Building React + A2UI Client bundle..."
+      "$REPO_ROOT/client/deploy.sh"
+    else
+      warn "npm not found; skipping client build (API-only mode)"
+    fi
+  fi
+
+  # Step 3: Stage centralized systemd unit file inside .state/systemd/
+  local rendered_unit="$STATE_DIR/systemd/$UNIT_NAME"
+  local staged_unit="$STAGING_DIR/$UNIT_NAME"
+  local uvicorn_exec="$REPO_ROOT/.venv/bin/uvicorn"
+  local server_exec_start
+  if [[ -x "$uvicorn_exec" ]]; then
+    server_exec_start="$uvicorn_exec backend.main:app --host 127.0.0.1 --port $bind_port --timeout-graceful-shutdown 5"
+  else
+    server_exec_start="$uv_bin run --offline --no-sync uvicorn backend.main:app --host 127.0.0.1 --port $bind_port --timeout-graceful-shutdown 5"
+  fi
+  cat > "$staged_unit" <<EOF
+[Unit]
+Description=agent-tunnel — Headless Multi-Session Agent Orchestrator Server
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=$REPO_ROOT
+EnvironmentFile=-$REPO_ROOT/.env
+Environment=PATH=%h/.local/bin:$STATE_DIR/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONPATH=$REPO_ROOT/server
+Environment=AGENT_TUNNEL_CONFIG=$REPO_ROOT/agent-tunnel.toml
+Environment=AGENT_TUNNEL_HOME=$STATE_DIR
+Environment=AGENT_TUNNEL_BIND_HOST=127.0.0.1
+Environment=AGENT_TUNNEL_BIND_PORT=$bind_port
+Environment=AGENT_TUNNEL_NTFY_BASE_URL=http://127.0.0.1:2586
+ExecStart=$server_exec_start
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+SuccessExitStatus=143
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
+EOF
+  mv -f "$staged_unit" "$rendered_unit"
+
+  local installed_systemd_link=""
+  local installed_ntfy_link=""
+  local installed_llama_link=""
+  local installed_bin_link=""
+  local systemd_enabled="false"
+  local tailscale_configured="false"
+
+  # Optional Step 3b: Render companion self-contained ntfy unit if .state/bin/ntfy is installed
+  local rendered_ntfy_unit=""
+  if [[ -x "$STATE_DIR/bin/ntfy" ]]; then
+    rendered_ntfy_unit="$STATE_DIR/systemd/$NTFY_UNIT_NAME"
+    cat > "$STAGING_DIR/$NTFY_UNIT_NAME" <<EOF
+[Unit]
+Description=agent-tunnel — Self-Hosted ntfy Push Bridge (Loopback)
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=$STATE_DIR
+ExecStart=$STATE_DIR/bin/ntfy serve --listen-http 127.0.0.1:2586 --cache-file $STATE_DIR/ntfy-cache.db --behind-proxy
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+    mv -f "$STAGING_DIR/$NTFY_UNIT_NAME" "$rendered_ntfy_unit"
+  fi
+
+  # Optional Step 3c: Only manage local llama-server companion unit when explicitly requested via --with-local-llama
+  # (server/ is orthogonal to llama.cpp and connects to any external OpenAI-compatible [llm].base_url)
+  local rendered_llama_unit=""
+  local gguf_model=""
+  if [[ "$with_local_llama" -eq 1 && -x "$STATE_DIR/bin/llama/llama-server" && -d "$STATE_DIR/models" ]]; then
+    gguf_model="$(find "$STATE_DIR/models" -type f \( -name '*-00001-of-*.gguf' -o -name '*.gguf' \) ! -name '*mmproj*' ! -name '*mtp*' | sort | head -n 1 || true)"
+  fi
+  if [[ -n "$gguf_model" ]]; then
+    rendered_llama_unit="$STATE_DIR/systemd/$LLAMA_UNIT_NAME"
+    cat > "$STAGING_DIR/$LLAMA_UNIT_NAME" <<EOF
+[Unit]
+Description=agent-tunnel — Local GPU llama-server (Qwen 4 Slot 0 A2UI + Worker Slots)
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=$STATE_DIR
+Environment=LD_LIBRARY_PATH=$STATE_DIR/bin/llama
+ExecStart=$STATE_DIR/bin/llama/llama-server -m $gguf_model --alias Qwen4-35B-A3B --host 127.0.0.1 --port 8090 -ngl 99 --parallel 2 --ctx-size 1048576 --kv-unified --cache-type-k q8_0 --cache-type-v q8_0 --cont-batching --flash-attn on
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+    mv -f "$STAGING_DIR/$LLAMA_UNIT_NAME" "$rendered_llama_unit"
+  fi
+
+  # Step 4: Atomically link systemd unit(s)
+  if [[ "$skip_systemd" -eq 0 ]]; then
+    installed_systemd_link="$systemd_dir/$UNIT_NAME"
+    atomic_symlink "$rendered_unit" "$installed_systemd_link"
+    push_rollback "safe_unlink_owned_symlink '$installed_systemd_link'"
+    if [[ -n "$rendered_ntfy_unit" ]]; then
+      installed_ntfy_link="$systemd_dir/$NTFY_UNIT_NAME"
+      atomic_symlink "$rendered_ntfy_unit" "$installed_ntfy_link"
+      push_rollback "safe_unlink_owned_symlink '$installed_ntfy_link'"
+    fi
+    if [[ -n "$rendered_llama_unit" ]]; then
+      installed_llama_link="$systemd_dir/$LLAMA_UNIT_NAME"
+      atomic_symlink "$rendered_llama_unit" "$installed_llama_link"
+      push_rollback "safe_unlink_owned_symlink '$installed_llama_link'"
+    fi
+    if should_use_systemctl "$systemd_dir" "$no_systemctl"; then
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+  fi
+
+  if [[ "${AGENT_TUNNEL_INSTALL_FAIL_AT:-}" == "after_systemd_link" ]]; then
+    err "Injected failure at after_systemd_link"
+    return 1
+  fi
+
+  # Step 5: Atomically link centralized CLI controller shim
+  if [[ "$skip_bin" -eq 0 ]]; then
+    installed_bin_link="$bin_dir/agent-tunnel"
+    atomic_symlink "$REPO_ROOT/scripts/agent-tunnel-ctl.sh" "$installed_bin_link"
+    push_rollback "safe_unlink_owned_symlink '$installed_bin_link'"
+  fi
+
+  if [[ "${AGENT_TUNNEL_INSTALL_FAIL_AT:-}" == "after_bin_link" ]]; then
+    err "Injected failure at after_bin_link"
+    return 1
+  fi
+
+  # Step 6: Optional service activation
+  if [[ "$enable_service" -eq 1 ]]; then
+    should_use_systemctl "$systemd_dir" "$no_systemctl" || { err "Cannot enable service (systemctl unavailable, disabled via --no-systemctl, or custom --systemd-dir)"; return 1; }
+    if command -v loginctl >/dev/null 2>&1; then
+      loginctl enable-linger "$USER" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$installed_ntfy_link" ]]; then
+      systemctl --user enable --force --now "$NTFY_UNIT_NAME"
+      push_rollback "systemctl --user disable --now '$NTFY_UNIT_NAME' >/dev/null 2>&1 || true"
+    fi
+    if [[ -n "$installed_llama_link" ]]; then
+      systemctl --user enable --force --now "$LLAMA_UNIT_NAME"
+      push_rollback "systemctl --user disable --now '$LLAMA_UNIT_NAME' >/dev/null 2>&1 || true"
+    fi
+    systemctl --user enable --force --now "$UNIT_NAME"
+    systemd_enabled="true"
+    push_rollback "systemctl --user disable --now '$UNIT_NAME' >/dev/null 2>&1 || true"
+  fi
+
+  # Step 7: Optional Tailscale Serve registration
+  if [[ "$enable_tailscale" -eq 1 ]]; then
+    command -v tailscale >/dev/null 2>&1 || { err "tailscale CLI not available"; return 1; }
+    tailscale serve --bg "$bind_port"
+    tailscale_configured="true"
+    push_rollback "tailscale serve --https=443 off >/dev/null 2>&1 || tailscale serve reset >/dev/null 2>&1 || true"
+  fi
+
+  # Step 8: Atomically commit install manifest (marks transaction committed)
+  if [[ "$tailscale_configured" == "false" && -f "$MANIFEST_PATH" ]]; then
+    local prev_ts
+    prev_ts="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("tailscale_configured", False)).lower())' "$MANIFEST_PATH" 2>/dev/null || echo false)"
+    [[ "$prev_ts" == "true" ]] && tailscale_configured="true"
+  fi
+  local staged_manifest="$STAGING_DIR/install-manifest.json"
+  python3 - "$staged_manifest" "$REPO_ROOT" "$STATE_DIR" "$installed_systemd_link" "$installed_ntfy_link" "$installed_llama_link" "$installed_bin_link" "$bind_port" "$systemd_enabled" "$tailscale_configured" <<'PY'
+import json, sys, time
+out, repo, state, sysd, ntfyl, llamal, binl, port, sysd_en, ts_en = sys.argv[1:]
+manifest = {
+    "version": 1,
+    "installed_at": time.time(),
+    "repo_root": repo,
+    "state_dir": state,
+    "bind_port": int(port),
+    "external_symlinks": [p for p in (sysd, ntfyl, llamal, binl) if p],
+    "systemd_unit_link": sysd or None,
+    "ntfy_unit_link": ntfyl or None,
+    "llama_unit_link": llamal or None,
+    "cli_bin_link": binl or None,
+    "systemd_enabled": sysd_en == "true",
+    "tailscale_configured": ts_en == "true",
+}
+with open(out, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, indent=2)
+PY
+  mv -f "$staged_manifest" "$MANIFEST_PATH"
+  rm -rf "$STAGING_DIR"
+
+  # Transaction committed! Clear rollback trap.
+  INSTALL_IN_PROGRESS=0
+  trap - EXIT INT TERM
+
+  log "Atomic installation complete!"
+  log "  Centralized repo  : $REPO_ROOT"
+  log "  Centralized state : $STATE_DIR"
+  log "  Install manifest  : $MANIFEST_PATH"
+  [[ -n "$installed_systemd_link" ]] && log "  systemd symlink   : $installed_systemd_link -> $rendered_unit"
+  [[ -n "$installed_bin_link" ]] && log "  CLI symlink       : $installed_bin_link -> $REPO_ROOT/scripts/agent-tunnel-ctl.sh"
+  log "Run './uninstall.sh' (or './uninstall.sh --purge') anytime for clean zero-leftover removal."
+}
+
+# ---------------------------------------------------------------------------
+# UNINSTALL (Atomic Clean Zero-Leftover Removal)
+# ---------------------------------------------------------------------------
+cmd_uninstall() {
+  local systemd_dir="$DEFAULT_SYSTEMD_DIR"
+  local bin_dir="$DEFAULT_BIN_DIR"
+  local no_systemctl=0
+  local purge_build_artifacts=0
+  local purge_repo=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --systemd-dir) systemd_dir="$2"; shift 2 ;;
+      --bin-dir) bin_dir="$2"; shift 2 ;;
+      --no-systemctl) no_systemctl=1; shift ;;
+      --purge) purge_build_artifacts=1; shift ;;
+      --purge-repo) purge_build_artifacts=1; purge_repo=1; shift ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: ./uninstall.sh [OPTIONS]
+  --purge        Also remove .venv, client/node_modules, client/dist, and .pytest_cache (leaves clean source)
+  --purge-repo   Remove everything including the repository directory itself
+  --systemd-dir  Override systemd user unit dir
+  --bin-dir      Override CLI shim dir
+EOF
+        return 0
+        ;;
+      *) err "Unknown uninstall option: $1"; return 2 ;;
+    esac
+  done
+
+  log "Starting clean zero-leftover uninstall for $REPO_ROOT..."
+
+  # Read manifest metadata if present
+  local manifest_symlinks=()
+  local ts_configured="false"
+  local sysd_enabled="false"
+  if [[ -f "$MANIFEST_PATH" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && manifest_symlinks+=("$line")
+    done < <(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print("\n".join(m.get("external_symlinks",[])))' "$MANIFEST_PATH" 2>/dev/null || true)
+    ts_configured="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("tailscale_configured", False)).lower())' "$MANIFEST_PATH" 2>/dev/null || echo false)"
+    sysd_enabled="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("systemd_enabled", False)).lower())' "$MANIFEST_PATH" 2>/dev/null || echo false)"
+  fi
+
+  # 1. Stop and disable all managed systemd user services (ONLY when targeting the host default unit dir for this state)
+  local touched_host_systemd=0
+  if should_use_systemctl "$systemd_dir" "$no_systemctl"; then
+    local u
+    for u in "$UNIT_NAME" "$NTFY_UNIT_NAME" "$LLAMA_UNIT_NAME"; do
+      if ! unit_belongs_to_state "$systemd_dir" "$u"; then
+        warn "Skipped stopping $u (belongs to a different state directory)"
+        continue
+      fi
+      if [[ "$sysd_enabled" == "true" ]] || systemctl --user is-active "$u" >/dev/null 2>&1 || systemctl --user is-enabled "$u" >/dev/null 2>&1; then
+        log "Stopping and disabling $u..."
+        systemctl --user disable --now "$u" >/dev/null 2>&1 || true
+        touched_host_systemd=1
+      fi
+    done
+  fi
+
+  # 2. Tear down tailscale serve ONLY if configured by our installer on the live host install
+  if [[ "$ts_configured" == "true" && "$no_systemctl" -eq 0 && "$(canon_path "$systemd_dir")" == "$(canon_path "$DEFAULT_SYSTEMD_DIR")" ]] && command -v tailscale >/dev/null 2>&1; then
+    log "Removing Tailscale serve registration created by agent-tunnel..."
+    tailscale serve --https=443 off >/dev/null 2>&1 || true
+  fi
+
+  # 3. Remove all external symlinks recorded in manifest + default locations (strictly ownership-checked)
+  local link
+  for link in "${manifest_symlinks[@]+"${manifest_symlinks[@]}"}" "$systemd_dir/$UNIT_NAME" "$systemd_dir/$NTFY_UNIT_NAME" "$systemd_dir/$LLAMA_UNIT_NAME" "$bin_dir/agent-tunnel"; do
+    [[ -n "$link" ]] && safe_unlink_owned_symlink "$link"
+  done
+
+  if [[ "$touched_host_systemd" -eq 1 ]] && should_use_systemctl "$systemd_dir" "$no_systemctl"; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+
+  # 4. Detach & prune every Git worktree from target user repos BEFORE deleting .state/
+  if [[ -d "$STATE_DIR" ]]; then
+    log "Detaching and pruning Git worktrees & Unix sockets..."
+    PYTHONPATH="$REPO_ROOT/server" python3 "$REPO_ROOT/server/backend/cleanup.py" --state-dir "$STATE_DIR" >/dev/null || true
+    log "Removing centralized state directory: $STATE_DIR"
+    rm -rf "$STATE_DIR"
+  fi
+
+  # 5. Optional --purge: strip virtualenvs & build artifacts back to clean source tree
+  if [[ "$purge_build_artifacts" -eq 1 ]]; then
+    log "Purging build artifacts (.venv, client/node_modules, client/dist, .pytest_cache, *.tsbuildinfo)..."
+    rm -rf "$REPO_ROOT/.venv" "$REPO_ROOT/server/.venv" "$REPO_ROOT/client/node_modules" "$REPO_ROOT/client/dist" "$REPO_ROOT/.pytest_cache"
+    rm -f "$REPO_ROOT/client/"*.tsbuildinfo
+    find "$REPO_ROOT/server" "$REPO_ROOT/hook" "$REPO_ROOT/config" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
+  fi
+
+  # 6. Post-uninstall verification audit
+  cmd_audit --systemd-dir "$systemd_dir" --bin-dir "$bin_dir" --expect-clean
+
+  if [[ "$purge_repo" -eq 1 ]]; then
+    log "Removing repository directory: $REPO_ROOT"
+    cd /
+    rm -rf "$REPO_ROOT"
+  fi
+
+  log "Clean uninstall finished with zero leftovers."
+}
+
+# ---------------------------------------------------------------------------
+# AUDIT / STATUS / CONTROL
+# ---------------------------------------------------------------------------
+cmd_audit() {
+  local systemd_dir="$DEFAULT_SYSTEMD_DIR"
+  local bin_dir="$DEFAULT_BIN_DIR"
+  local expect_clean=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --systemd-dir) systemd_dir="$2"; shift 2 ;;
+      --bin-dir) bin_dir="$2"; shift 2 ;;
+      --expect-clean) expect_clean=1; shift ;;
+      *) shift ;;
+    esac
+  done
+
+  local leftovers=0
+  local u
+  for u in "$UNIT_NAME" "$NTFY_UNIT_NAME" "$LLAMA_UNIT_NAME"; do
+    if [[ -L "$systemd_dir/$u" || -e "$systemd_dir/$u" ]]; then
+      [[ "$expect_clean" -eq 1 ]] && { err "Leftover systemd unit: $systemd_dir/$u"; leftovers=$((leftovers + 1)); }
+    fi
+  done
+  if [[ -L "$bin_dir/agent-tunnel" || -e "$bin_dir/agent-tunnel" ]]; then
+    [[ "$expect_clean" -eq 1 ]] && { err "Leftover CLI symlink: $bin_dir/agent-tunnel"; leftovers=$((leftovers + 1)); }
+  fi
+  if [[ -d "$STATE_DIR" ]]; then
+    [[ "$expect_clean" -eq 1 ]] && { err "Leftover state dir: $STATE_DIR"; leftovers=$((leftovers + 1)); }
+  fi
+
+  if [[ "$expect_clean" -eq 1 ]]; then
+    if [[ "$leftovers" -ne 0 ]]; then
+      err "Audit failed: $leftovers leftover item(s) detected."
+      return 1
+    fi
+    log "Post-uninstall audit: 0 external symlinks, 0 state files remaining."
+    return 0
+  fi
+
+  log "Audit for $REPO_ROOT"
+  log "  State dir ($STATE_DIR): $([[ -d "$STATE_DIR" ]] && echo 'present' || echo 'absent')"
+  log "  Manifest ($MANIFEST_PATH): $([[ -f "$MANIFEST_PATH" ]] && echo 'present' || echo 'absent')"
+  log "  systemd link ($systemd_dir/$UNIT_NAME): $([[ -L "$systemd_dir/$UNIT_NAME" ]] && readlink "$systemd_dir/$UNIT_NAME" || echo 'absent')"
+  log "  ntfy link ($systemd_dir/$NTFY_UNIT_NAME): $([[ -L "$systemd_dir/$NTFY_UNIT_NAME" ]] && readlink "$systemd_dir/$NTFY_UNIT_NAME" || echo 'absent')"
+  log "  llama link ($systemd_dir/$LLAMA_UNIT_NAME): $([[ -L "$systemd_dir/$LLAMA_UNIT_NAME" ]] && readlink "$systemd_dir/$LLAMA_UNIT_NAME" || echo 'absent')"
+  log "  CLI link ($bin_dir/agent-tunnel): $([[ -L "$bin_dir/agent-tunnel" ]] && readlink "$bin_dir/agent-tunnel" || echo 'absent')"
+}
+
+cmd_deploy() {
+  local target="${1:-all}"
+  shift || true
+  case "$target" in
+    server) exec "$REPO_ROOT/server/deploy.sh" "$@" ;;
+    hook)   exec "$REPO_ROOT/hook/deploy.sh" "$@" ;;
+    client) exec "$REPO_ROOT/client/deploy.sh" "$@" ;;
+    all)
+      "$REPO_ROOT/client/deploy.sh"
+      "$REPO_ROOT/server/deploy.sh" --skip-deps "$@"
+      local hook_enabled="true"
+      if [[ -f "$REPO_ROOT/agent-tunnel.toml" && -f "$REPO_ROOT/config/loader.py" ]]; then
+        hook_enabled="$(python3 "$REPO_ROOT/config/loader.py" --config "$REPO_ROOT/agent-tunnel.toml" --get hook.enabled 2>/dev/null || echo true)"
+      fi
+      if [[ "${hook_enabled,,}" != "false" && "$hook_enabled" != "0" ]]; then
+        "$REPO_ROOT/hook/deploy.sh"
+      else
+        log "Skipping hook/ deployment ([hook].enabled = false)"
+      fi
+      ;;
+    *)
+      err "Unknown deploy target: $target (expected: server | hook | client | all)"
+      return 2
+      ;;
+  esac
+}
+
+cmd_main() {
+  local subcmd="${1:-help}"
+  shift || true
+  case "$subcmd" in
+    install)   cmd_install "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    deploy)    cmd_deploy "$@" ;;
+    audit)     cmd_audit "$@" ;;
+    start)     systemctl --user start "$UNIT_NAME" ;;
+    stop)      systemctl --user stop "$UNIT_NAME" ;;
+    restart)   systemctl --user restart "$UNIT_NAME" ;;
+    status)    systemctl --user status "$UNIT_NAME" --no-pager || cmd_audit ;;
+    logs)      journalctl --user -u "$UNIT_NAME" -f ;;
+    *)
+      cat <<'EOF'
+agent-tunnel centralized controller
+
+Commands:
+  install [opts]         Atomically install deps, build client, link systemd & CLI shim
+  uninstall [opts]       Atomically stop service, prune Git worktrees, remove symlinks & .state/
+  deploy [server|hook|client|all]  Deploy individual component(s) using centralized agent-tunnel.toml
+  audit                  Report exact centralized state & external symlink footprint
+  start|stop|restart|status|logs Control server systemd user service
+EOF
+      ;;
+  esac
+}
+
+cmd_main "$@"

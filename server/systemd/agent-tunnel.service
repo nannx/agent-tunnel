@@ -1,0 +1,28 @@
+# Reference systemd user unit template for `server/`.
+# Running `./install.sh` or `./server/deploy.sh` renders the exact unit into `.state/systemd/agent-tunnel.service`.
+[Unit]
+Description=agent-tunnel — Headless Multi-Session Agent Orchestrator Server
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-tunnel
+EnvironmentFile=-%h/agent-tunnel/.env
+Environment=PATH=%h/.local/bin:%h/agent-tunnel/.state/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONPATH=%h/agent-tunnel/server
+Environment=AGENT_TUNNEL_CONFIG=%h/agent-tunnel/agent-tunnel.toml
+Environment=AGENT_TUNNEL_HOME=%h/agent-tunnel/.state
+Environment=AGENT_TUNNEL_BIND_HOST=127.0.0.1
+Environment=AGENT_TUNNEL_BIND_PORT=8443
+Environment=AGENT_TUNNEL_NTFY_BASE_URL=http://127.0.0.1:2586
+ExecStart=%h/agent-tunnel/.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8443 --timeout-graceful-shutdown 5
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+SuccessExitStatus=143
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
