@@ -2,7 +2,11 @@
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](./LICENSE)
 
-Native Linux (`systemd`, zero Docker), modular **3-component** headless orchestration platform connecting your phone or browser over **Tailscale** to `N` isolated parallel coding-agent sessions (**Antigravity**, **OpenCode** backed by local `llama.cpp`, and **Codex**) with Sleep-on-Idle & Wake-on-Message support.
+Native Linux (`systemd`, zero Docker), modular **3-component** headless orchestration platform connecting your phone or browser over **Tailscale** to `N` isolated parallel coding-agent sessions (**Antigravity**, **OpenCode** backed by local `llama.cpp`, **Codex**, and custom `[agents.*]` ACP CLIs) with Sleep-on-Idle & Wake-on-Message support.
+
+## Architecture
+
+![agent-tunnel 3-Component Architecture](./docs/architecture.png)
 
 ## 3 Self-Contained Components
 
