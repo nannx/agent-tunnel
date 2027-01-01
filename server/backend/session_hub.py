@@ -186,6 +186,7 @@ class SessionHub:
             store=store,
             on_dispatch=self._handle_scheduled_dispatch,
             on_schedule_fired=self._notify_schedule_fired,
+            on_before_emit=self.flush_session_drivers,
         )
         self._shutting_down = False
 
@@ -331,6 +332,16 @@ class SessionHub:
             )
         return agent
 
+    async def flush_session_drivers(self, session_id: str) -> None:
+        """Flush any buffered streaming text on active drivers in `session_id` before a new timeline boundary."""
+        for (sid, _aid), drv in list(self._drivers.items()):
+            if sid != session_id:
+                continue
+            try:
+                await drv.flush_message_buffer()
+            except Exception:
+                logger.exception("Failed flushing message buffer for %s/%s", sid, _aid)
+
     async def steer_session(self, session_id: str, req: SteerRequest) -> dict[str, Any]:
         session = await self.store.get_session(session_id)
         if not session:
@@ -358,6 +369,10 @@ class SessionHub:
             targets = [a for a in agents if a.id == clean_id]
             if not targets:
                 raise KeyError(f"Agent '{clean_id}' not found in session '{session_id}'")
+
+        # Commit any already-streamed assistant text BEFORE recording the new user message
+        # so the user's message can never receive a lower seq_id than the agent's prior reply.
+        await self.flush_session_drivers(session_id)
 
         await self.store.append_event(
             session_id,
@@ -1326,9 +1341,6 @@ class SessionHub:
         elif event.kind == "message":
             msg_text = str(event.payload.get("text") or "")
             self._last_messages[(session.id, agent.id)] = msg_text
-            self.store.publish_live_frame(
-                {"kind": "text_clear", "session_id": session.id, "agent_id": agent.id}
-            )
             if msg_text.strip():
                 await self.store.append_event(
                     session.id,
@@ -1340,6 +1352,9 @@ class SessionHub:
                         "text": msg_text,
                     },
                 )
+            self.store.publish_live_frame(
+                {"kind": "text_clear", "session_id": session.id, "agent_id": agent.id}
+            )
         elif event.kind == "turn_complete":
             if self._is_local_gpu(agent.provider):
                 self.gpu_scheduler.release(session.id, agent.id)

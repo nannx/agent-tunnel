@@ -124,6 +124,8 @@ export interface ChatEntry {
   files?: DiffFileEntry[];
   created_at: number;
   optimistic?: boolean;
+  /** Max persisted seq_id present when this optimistic message was queued, so duplicate texts match cleanly. */
+  after_seq?: number;
 }
 
 export interface A2uiComponentNode {

@@ -175,9 +175,20 @@ class AcpDriver(AgentDriver):
         )
         self._prompt_task = asyncio.create_task(self._run_prompt_turn(text))
 
+    async def flush_message_buffer(self) -> None:
+        """Atomically drain buffered streaming text and emit a persisted `message` event."""
+        if not self._message_buf:
+            return
+        full_text = "".join(self._message_buf)
+        self._message_buf.clear()
+        if full_text.strip():
+            await self.on_event(
+                DriverEvent("message", self.session_id, self.agent_id, {"text": full_text})
+            )
+
     async def _run_prompt_turn(self, text: str) -> None:
         async with self._turn_lock:
-            self._message_buf.clear()
+            await self.flush_message_buffer()
             try:
                 res = await self._rpc_call(
                     "session/prompt",
@@ -187,18 +198,15 @@ class AcpDriver(AgentDriver):
                     },
                     timeout=3600.0,
                 )
-                if self._message_buf:
-                    full_text = "".join(self._message_buf)
-                    self._message_buf.clear()
-                    await self.on_event(
-                        DriverEvent("message", self.session_id, self.agent_id, {"text": full_text})
-                    )
+                await self.flush_message_buffer()
                 await self.on_event(
                     DriverEvent("turn_complete", self.session_id, self.agent_id, {"result": res})
                 )
             except asyncio.CancelledError:
+                await self.flush_message_buffer()
                 return
             except Exception as exc:
+                await self.flush_message_buffer()
                 await self.on_event(
                     DriverEvent("error", self.session_id, self.agent_id, {"error": str(exc)})
                 )
@@ -214,6 +222,7 @@ class AcpDriver(AgentDriver):
         await self.send_turn(text)
 
     async def interrupt_turn(self) -> None:
+        await self.flush_message_buffer()
         if self.native_thread_id:
             await self._write_json(
                 {
@@ -417,6 +426,7 @@ class AcpDriver(AgentDriver):
 
             key = str(raw_id)
             self._pending_permissions[key] = (raw_id, options)
+            await self.flush_message_buffer()
             await self.on_event(
                 DriverEvent(
                     kind="gate_request",
@@ -448,6 +458,8 @@ class AcpDriver(AgentDriver):
                         DriverEvent("text_delta", self.session_id, self.agent_id, {"delta": delta})
                     )
             elif utype in ("tool_call", "tool_call_update"):
+                if utype == "tool_call":
+                    await self.flush_message_buffer()
                 await self.on_event(
                     DriverEvent(
                         "tool_use" if utype == "tool_call" else "tool_result",

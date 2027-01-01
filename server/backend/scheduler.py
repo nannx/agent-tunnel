@@ -98,10 +98,12 @@ class WakeupScheduler:
         store: EventStore,
         on_dispatch: WakeupDispatchCb,
         on_schedule_fired: Callable[[SessionRecord, ScheduledEventRecord], Awaitable[None]] | None = None,
+        on_before_emit: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self.store = store
         self._on_dispatch = on_dispatch
         self.on_schedule_fired = on_schedule_fired
+        self._on_before_emit = on_before_emit
         self._task: asyncio.Task[None] | None = None
         self._wakeup = asyncio.Event()
         self._shutting_down = False
@@ -338,6 +340,12 @@ class WakeupScheduler:
             )
             run_note = f" · run {schedule.run_count}{cap}{next_info}"
         wakeup_prompt = f"[Scheduled wakeup fired — {title} · {timing}{run_note}]\n\n{schedule.prompt}"
+
+        if self._on_before_emit is not None:
+            try:
+                await self._on_before_emit(session.id)
+            except Exception:
+                logger.exception("on_before_emit hook failed for %s", session.id)
 
         await self.store.append_event(
             session.id,

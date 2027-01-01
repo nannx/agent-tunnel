@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { A2uiMessageProcessor, type SurfaceState } from '../a2ui/messageProcessor';
 import { apiUrl, wsUrl } from '../config';
+import { mergeChatEntries } from '../utils/chatOrder';
 import type {
   ChatEntry,
   DesktopWakeState,
@@ -69,28 +70,6 @@ function eventToChatEntry(ev: EventRecord): ChatEntry | null {
     };
   }
   return null;
-}
-
-function mergeChatEntries(existing: ChatEntry[], incoming: ChatEntry[]): ChatEntry[] {
-  const bySeq = new Map<number, ChatEntry>();
-  for (const item of existing) {
-    if (!item.optimistic) {
-      bySeq.set(item.seq_id, item);
-    }
-  }
-  for (const item of incoming) {
-    bySeq.set(item.seq_id, item);
-  }
-  // Keep optimistic prompts only if no persisted user_prompt with matching text arrived yet
-  const persistedTexts = new Set(
-    Array.from(bySeq.values())
-      .filter((e) => e.entry_type === 'user_prompt')
-      .map((e) => `${e.target || ''}:${e.text || ''}`)
-  );
-  const remainingOptimistic = existing.filter(
-    (e) => e.optimistic && !persistedTexts.has(`${e.target || ''}:${e.text || ''}`)
-  );
-  return [...Array.from(bySeq.values()).sort((a, b) => a.seq_id - b.seq_id), ...remainingOptimistic];
 }
 
 export function useEventStream() {
@@ -304,22 +283,32 @@ export function useEventStream() {
 
   const appendOptimisticUserPrompt = useCallback(
     (sessionId: string, target: string, text: string, hardInterrupt: boolean): number => {
-      const tempId = -Date.now();
-      const entry: ChatEntry = {
-        seq_id: tempId,
-        session_id: sessionId,
-        agent_id: 'user',
-        entry_type: 'user_prompt',
-        target,
-        text,
-        hard_interrupt: hardInterrupt,
-        created_at: Date.now() / 1000,
-        optimistic: true,
-      };
-      setChatBySession((prev) => ({
-        ...prev,
-        [sessionId]: [...(prev[sessionId] || []), entry],
-      }));
+      const tempId = -Date.now() - Math.floor(Math.random() * 1000);
+      setChatBySession((prev) => {
+        const current = prev[sessionId] || [];
+        let maxSeq = 0;
+        for (const e of current) {
+          if (!e.optimistic && e.seq_id > maxSeq) {
+            maxSeq = e.seq_id;
+          }
+        }
+        const entry: ChatEntry = {
+          seq_id: tempId,
+          session_id: sessionId,
+          agent_id: 'user',
+          entry_type: 'user_prompt',
+          target,
+          text,
+          hard_interrupt: hardInterrupt,
+          created_at: Date.now() / 1000,
+          optimistic: true,
+          after_seq: maxSeq,
+        };
+        return {
+          ...prev,
+          [sessionId]: [...current, entry],
+        };
+      });
       return tempId;
     },
     []
@@ -448,6 +437,16 @@ export function useEventStream() {
               ...prev,
               [ev.session_id]: mergeChatEntries(prev[ev.session_id] || [], [ce]),
             }));
+            // Clear any ephemeral streaming bubble once the agent's persisted message or error lands
+            if (ce.entry_type === 'agent_message' || ce.entry_type === 'error') {
+              setStreamingBySession((prev) => {
+                const sessMap = prev[ev.session_id];
+                if (!sessMap || !(ce.agent_id in sessMap)) return prev;
+                const next = { ...sessMap };
+                delete next[ce.agent_id];
+                return { ...prev, [ev.session_id]: next };
+              });
+            }
           }
           if (ev.kind === 'visualize_updated' && ev.raw_payload) {
             const meta: VisualizationMeta = {

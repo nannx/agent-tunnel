@@ -203,6 +203,10 @@ class AgentDriver(ABC):
     ) -> None:
         ...
 
+    async def flush_message_buffer(self) -> None:
+        """Flush any buffered streaming assistant text as a persisted `message` event."""
+        return None
+
     async def start_review(self, instructions: str) -> None:
         await self.send_turn(f"Please perform a thorough code review:\n{instructions}")
 

@@ -12,6 +12,7 @@ import type {
 import { providerBadgeClass } from '../utils/providerMeta';
 import { MarkdownView } from './MarkdownView';
 import { selectActiveDecisionChips } from '../utils/decisionChips';
+import { partitionChatEntries } from '../utils/chatOrder';
 
 interface Props {
   session: SessionRecord;
@@ -211,10 +212,18 @@ export function ChatPane({
     }
   }, [agents, target]);
 
+  // Separate server-persisted entries from still-sending optimistic user prompts.
+  // Persisted history renders before live streaming bubbles; optimistic user prompts
+  // render AFTER streaming bubbles so a just-typed message never jumps above an agent's reply.
+  const { persisted: persistedEntries, optimistic: optimisticEntries } = useMemo(
+    () => partitionChatEntries(entries),
+    [entries]
+  );
+
   // Group consecutive tool_step entries by the same agent into compact collapsible trails
   const blocks = useMemo<TimelineBlock[]>(() => {
     const out: TimelineBlock[] = [];
-    for (const entry of entries) {
+    for (const entry of persistedEntries) {
       if (entry.entry_type === 'tool_step') {
         const last = out[out.length - 1];
         if (last && last.kind === 'tool_group' && last.agentId === entry.agent_id) {
@@ -233,7 +242,7 @@ export function ChatPane({
       }
     }
     return out;
-  }, [entries]);
+  }, [persistedEntries]);
 
   // Extract active Slot 0 quick-reply Decision Chips (only for the latest agent turn)
   const latestChips = useMemo(
@@ -357,7 +366,7 @@ export function ChatPane({
 
       {/* Scrollable Chat History */}
       <div className="flex-1 overflow-y-auto px-3.5 sm:px-4 py-4 space-y-3">
-        {blocks.length === 0 && streamingEntries.length === 0 && (
+        {blocks.length === 0 && streamingEntries.length === 0 && optimisticEntries.length === 0 && (
           <div className="rounded-2xl border border-dashed border-slate-800 p-6 text-center space-y-1.5">
             <div className="text-sm font-semibold text-slate-200">Session Ready</div>
             <p className="text-xs text-slate-400">
@@ -548,6 +557,24 @@ export function ChatPane({
               <span className="text-[11px] text-indigo-300 animate-pulse">Streaming…</span>
             </div>
             <MarkdownView content={stream.text} />
+          </div>
+        ))}
+
+        {/* Optimistic In-Flight User Prompts (always rendered AFTER live streaming replies) */}
+        {optimisticEntries.map((entry) => (
+          <div key={entry.seq_id} className="flex justify-end">
+            <div className="max-w-[88%] rounded-2xl rounded-br-sm px-3.5 py-2.5 shadow-sm space-y-1 bg-indigo-600/80 text-white">
+              <div className="flex items-center justify-between gap-3 text-[11px] text-indigo-100/85">
+                <span className="font-semibold">
+                  You → {entry.target || '@session'}
+                  {entry.hard_interrupt ? ' · Interrupt' : ''}
+                </span>
+                <span className="opacity-80">Sending…</span>
+              </div>
+              <div className="text-sm whitespace-pre-wrap leading-relaxed break-words">
+                {entry.text}
+              </div>
+            </div>
           </div>
         ))}
 

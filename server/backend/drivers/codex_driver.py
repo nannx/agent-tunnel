@@ -48,6 +48,7 @@ class CodexAppServerDriver(AgentDriver):
         self._session_approved_commands: set[str] = set()
         self._active_turn_id: str | None = None
         self._message_buf: list[str] = []
+        self._flushed_item_text: str = ""
 
     @property
     def pid(self) -> int | None:
@@ -138,7 +139,20 @@ class CodexAppServerDriver(AgentDriver):
             # If no turn is actively running, start a fresh turn instead.
             await self.send_turn(text)
 
+    async def flush_message_buffer(self) -> None:
+        """Atomically drain buffered streaming text and emit a persisted `message` event."""
+        if not self._message_buf:
+            return
+        text = "".join(self._message_buf)
+        self._message_buf.clear()
+        self._flushed_item_text += text
+        if text.strip():
+            await self.on_event(
+                DriverEvent("message", self.session_id, self.agent_id, {"text": text})
+            )
+
     async def interrupt_turn(self) -> None:
+        await self.flush_message_buffer()
         if not self.native_thread_id:
             return
         try:
@@ -335,6 +349,7 @@ class CodexAppServerDriver(AgentDriver):
                 return
 
             self._pending_server_requests[rpc_key] = (raw_id, method)
+            await self.flush_message_buffer()
             await self.on_event(
                 DriverEvent(
                     kind="gate_request",
@@ -410,15 +425,26 @@ class CodexAppServerDriver(AgentDriver):
         elif method in ("item/started", "item/updated"):
             item = params.get("item") or params
             itype = str(item.get("type") or method)
+            if method == "item/started" and itype != "agentMessage":
+                await self.flush_message_buffer()
             await self.on_event(
                 DriverEvent("tool_use", self.session_id, self.agent_id, {"name": itype, "item": item})
             )
         elif method == "item/completed":
             item = params.get("item") or params
             if item.get("type") == "agentMessage":
-                text = str(item.get("text") or "".join(self._message_buf))
+                raw_text = str(item.get("text") or "")
+                buf_text = "".join(self._message_buf)
                 self._message_buf.clear()
-                if text:
+                flushed = self._flushed_item_text
+                self._flushed_item_text = ""
+                if flushed and raw_text.startswith(flushed):
+                    text = raw_text[len(flushed):]
+                elif flushed and not buf_text:
+                    text = ""
+                else:
+                    text = raw_text or buf_text
+                if text.strip():
                     await self.on_event(
                         DriverEvent("message", self.session_id, self.agent_id, {"text": text})
                     )
@@ -427,12 +453,8 @@ class CodexAppServerDriver(AgentDriver):
                     DriverEvent("tool_result", self.session_id, self.agent_id, {"item": item})
                 )
         elif method == "turn/completed":
-            if self._message_buf:
-                text = "".join(self._message_buf)
-                self._message_buf.clear()
-                await self.on_event(
-                    DriverEvent("message", self.session_id, self.agent_id, {"text": text})
-                )
+            await self.flush_message_buffer()
+            self._flushed_item_text = ""
             await self.on_event(
                 DriverEvent("turn_complete", self.session_id, self.agent_id, {"params": params})
             )
