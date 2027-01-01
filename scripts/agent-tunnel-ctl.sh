@@ -460,7 +460,7 @@ cmd_uninstall() {
       -h|--help)
         cat <<'EOF'
 Usage: ./uninstall.sh [OPTIONS]
-  --purge        Also remove .venv, client/node_modules, client/dist, and .pytest_cache (leaves clean source)
+  --purge        Also remove .venv, gateway/rust/target, client/node_modules, client/dist, and .pytest_cache (leaves clean source)
   --purge-repo   Remove everything including the repository directory itself
   --systemd-dir  Override systemd user unit dir
   --bin-dir      Override CLI shim dir
@@ -528,8 +528,8 @@ EOF
 
   # 5. Optional --purge: strip virtualenvs & build artifacts back to clean source tree
   if [[ "$purge_build_artifacts" -eq 1 ]]; then
-    log "Purging build artifacts (.venv, client/node_modules, client/dist, .pytest_cache, *.tsbuildinfo)..."
-    rm -rf "$REPO_ROOT/.venv" "$REPO_ROOT/server/.venv" "$REPO_ROOT/client/node_modules" "$REPO_ROOT/client/dist" "$REPO_ROOT/.pytest_cache"
+    log "Purging build artifacts (.venv, gateway/rust/target, client/node_modules, client/dist, .pytest_cache, *.tsbuildinfo)..."
+    rm -rf "$REPO_ROOT/.venv" "$REPO_ROOT/server/.venv" "$REPO_ROOT/gateway/rust/target" "$REPO_ROOT/client/node_modules" "$REPO_ROOT/client/dist" "$REPO_ROOT/.pytest_cache"
     rm -f "$REPO_ROOT/client/"*.tsbuildinfo
     find "$REPO_ROOT/server" "$REPO_ROOT/gateway" "$REPO_ROOT/config" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
   fi

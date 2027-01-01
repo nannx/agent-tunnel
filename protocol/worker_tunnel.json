@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agent-tunnel WorkerTunnel Wire Protocol",
+  "description": "Canonical bidirectional WebSocket JSON frame contract between server/backend/worker_link.py (Desktop) and gateway/ (Python & Rust Edge Gateways) over WSS /internal/worker/link.",
+  "version": "1.0.0",
+  "constants": {
+    "endpoint": "/internal/worker/link",
+    "heartbeat_interval_sec": 8.0,
+    "heartbeat_timeout_sec": 25.0,
+    "max_message_bytes": 16777216,
+    "auth_headers": ["X-Gateway-Token", "X-Wake-Token"],
+    "ephemeral_stream_kinds": ["text_delta", "text_clear", "agent_status"]
+  },
+  "$defs": {
+    "gateway_to_worker": {
+      "gateway_hello": {
+        "type": "object",
+        "required": ["type", "since_seq"],
+        "properties": {
+          "type": { "const": "gateway_hello" },
+          "since_seq": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "http_request": {
+        "type": "object",
+        "required": ["type", "req_id", "method", "path", "query", "headers", "body_b64"],
+        "properties": {
+          "type": { "const": "http_request" },
+          "req_id": { "type": "string" },
+          "method": { "type": "string" },
+          "path": { "type": "string" },
+          "query": { "type": "string" },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+          "body_b64": { "type": "string" }
+        }
+      },
+      "pong": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": { "const": "pong" }
+        }
+      }
+    },
+    "worker_to_gateway": {
+      "http_response": {
+        "type": "object",
+        "required": ["type", "req_id", "status", "headers", "body_b64"],
+        "properties": {
+          "type": { "const": "http_response" },
+          "req_id": { "type": "string" },
+          "status": { "type": "integer" },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+          "body_b64": { "type": "string" }
+        }
+      },
+      "stream_frame": {
+        "type": "object",
+        "required": ["type", "frame"],
+        "properties": {
+          "type": { "const": "stream_frame" },
+          "frame": { "type": "object" }
+        }
+      },
+      "worker_sleeping": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": { "const": "worker_sleeping" },
+          "next_wake_at": { "type": ["number", "null"] }
+        }
+      },
+      "ping": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": { "const": "ping" }
+        }
+      }
+    }
+  },
+  "examples": {
+    "gateway_to_worker": [
+      {
+        "type": "gateway_hello",
+        "since_seq": 42
+      },
+      {
+        "type": "http_request",
+        "req_id": "rpc_0123456789ab",
+        "method": "POST",
+        "path": "/api/v1/sessions/sess_abc/steer",
+        "query": "refresh=true",
+        "headers": {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": "idem_1"
+        },
+        "body_b64": "eyJ0ZXh0IjoiaGkifQ=="
+      },
+      {
+        "type": "pong"
+      }
+    ],
+    "worker_to_gateway": [
+      {
+        "type": "http_response",
+        "req_id": "rpc_0123456789ab",
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body_b64": "eyJvayI6dHJ1ZX0="
+      },
+      {
+        "type": "stream_frame",
+        "frame": {
+          "seq_id": 43,
+          "session_id": "sess_abc",
+          "kind": "chat_entry",
+          "agent_id": "agy",
+          "raw_payload": { "text": "hello" }
+        }
+      },
+      {
+        "type": "worker_sleeping",
+        "next_wake_at": 1798836000.0
+      },
+      {
+        "type": "ping"
+      }
+    ]
+  }
+}

@@ -131,8 +131,21 @@ def build_sessions_router(ctx: GatewayContext) -> APIRouter:
         return await ctx.cached_or_upstream("repos", "/api/v1/repos", {"repos": []})
 
     @router.get("/api/v1/quotas")
-    async def quotas(_u: str = Depends(ctx.verify_client_user)) -> Any:
-        return await ctx.cached_or_upstream("quotas", "/api/v1/quotas", {"fetched_at": time.time(), "providers": []})
+    async def quotas(request: Request, _u: str = Depends(ctx.verify_client_user)) -> Any:
+        up = await ctx.try_upstream_get(
+            "/api/v1/quotas",
+            query_string=request.url.query,
+            timeout=5.0,
+            mark_sleeping_reason="upstream_fetch_failed",
+        )
+        if up is not None and up.status_code == 200:
+            try:
+                data = up.json()
+                await ctx.store.set_meta("quotas", data)
+                return data
+            except ValueError:
+                pass
+        return await ctx.store.get_meta("quotas", {"fetched_at": time.time(), "providers": []})
 
     @router.get("/api/v1/sessions/{session_id}/raw")
     async def session_raw(
@@ -202,6 +215,10 @@ def build_sessions_router(ctx: GatewayContext) -> APIRouter:
         _u: str = Depends(ctx.verify_client_user),
     ) -> Response:
         rel = asset_path.strip("/") or "index.html"
+        if "\x00" in rel or rel.startswith(("/", "\\")) or any(
+            seg in ("", ".", "..") for seg in rel.replace("\\", "/").split("/")
+        ):
+            raise HTTPException(status_code=404, detail="Visualization asset not found")
         up = await ctx.try_upstream_get(
             f"/s/{session_id}/viz/{rel}",
             query_string=f"v={v}" if v else "",

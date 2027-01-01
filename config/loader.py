@@ -501,6 +501,7 @@ def resolve_gateway_env(cfg: dict[str, Any]) -> dict[str, str]:
         "WAKE_REQUIRE_TAILSCALE_HEADER": "true",
         "WAKE_TOKEN": token,
         "GATEWAY_ENABLED": _bool_str(gw_sec.get("gateway_enabled", False)),
+        "GATEWAY_RUNTIME": str(gw_sec.get("runtime") or "python").strip().lower(),
         "GATEWAY_WAKE_ON_APP_OPEN": _bool_str(gw_sec.get("wake_on_app_open", False)),
         "GATEWAY_UPSTREAM_URL": str(gw_sec.get("upstream_url") or srv.get("public_url") or "").strip().rstrip("/"),
         "GATEWAY_PUBLIC_URL": gw_public,

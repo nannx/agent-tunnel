@@ -31,6 +31,7 @@ GATEWAY_WAKE_ON_APP_OPEN="false"
 GATEWAY_UPSTREAM_URL=""
 GATEWAY_PUBLIC_URL=""
 GATEWAY_NTFY_BASE_URL=""
+GATEWAY_RUNTIME="python"
 REINSTALL_DEPS=0
 NTFY_MODE="auto"
 
@@ -69,12 +70,14 @@ if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
   GATEWAY_UPSTREAM_URL="${GATEWAY_UPSTREAM_URL:-}"
   GATEWAY_PUBLIC_URL="${GATEWAY_PUBLIC_URL:-}"
   GATEWAY_NTFY_BASE_URL="${GATEWAY_NTFY_BASE_URL:-}"
+  GATEWAY_RUNTIME="${GATEWAY_RUNTIME:-python}"
 fi
 
 # Second pass: CLI flags override config values
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config) shift 2 ;;
+    --runtime) GATEWAY_RUNTIME="$2"; shift 2 ;;
     --macs) MACS="$2"; shift 2 ;;
     --broadcast) BROADCAST="$2"; shift 2 ;;
     --desktop-ip) DESKTOP_IP="$2"; shift 2 ;;
@@ -105,14 +108,44 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$INSTALL_DIR" "$STATE_DIR" "$UNIT_DIR"
+GATEWAY_RUNTIME="${GATEWAY_RUNTIME,,}"
+if [[ "$GATEWAY_RUNTIME" != "rust" && "$GATEWAY_RUNTIME" != "python" ]]; then
+  echo "ERROR: Invalid --runtime '$GATEWAY_RUNTIME' (expected 'rust' or 'python')" >&2
+  exit 2
+fi
 
+mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/bin" "$STATE_DIR" "$UNIT_DIR"
+
+RUST_BIN_INSTALLED=""
+if [[ "$GATEWAY_RUNTIME" == "rust" ]]; then
+  if [[ -x "$SCRIPT_DIR/bin/agent-tunnel-gateway" ]]; then
+    cp "$SCRIPT_DIR/bin/agent-tunnel-gateway" "$INSTALL_DIR/bin/agent-tunnel-gateway.new"
+    chmod 755 "$INSTALL_DIR/bin/agent-tunnel-gateway.new"
+    mv -f "$INSTALL_DIR/bin/agent-tunnel-gateway.new" "$INSTALL_DIR/bin/agent-tunnel-gateway"
+    RUST_BIN_INSTALLED="$INSTALL_DIR/bin/agent-tunnel-gateway"
+  elif [[ -x "$SCRIPT_DIR/rust/scripts/build-pi.sh" ]] && command -v cargo >/dev/null 2>&1; then
+    _built="$(bash "$SCRIPT_DIR/rust/scripts/build-pi.sh" | tail -n 1)"
+    cp "$_built" "$INSTALL_DIR/bin/agent-tunnel-gateway.new"
+    chmod 755 "$INSTALL_DIR/bin/agent-tunnel-gateway.new"
+    mv -f "$INSTALL_DIR/bin/agent-tunnel-gateway.new" "$INSTALL_DIR/bin/agent-tunnel-gateway"
+    RUST_BIN_INSTALLED="$INSTALL_DIR/bin/agent-tunnel-gateway"
+  elif [[ -x "$INSTALL_DIR/bin/agent-tunnel-gateway" ]]; then
+    RUST_BIN_INSTALLED="$INSTALL_DIR/bin/agent-tunnel-gateway"
+  else
+    echo "WARN: GATEWAY_RUNTIME=rust requested, but no Rust binary found; falling back to python runtime." >&2
+    GATEWAY_RUNTIME="python"
+  fi
+fi
+
+# Always mirror Python gateway package (excluding rust/target, tests, __pycache__) for instant fallback
 rm -rf "$INSTALL_DIR/gateway"
 mkdir -p "$INSTALL_DIR/gateway"
 if [[ -d "$SCRIPT_DIR/gateway" ]]; then
-  cp -r "$SCRIPT_DIR/gateway/." "$INSTALL_DIR/gateway/"
+  tar --exclude='rust' --exclude='tests' --exclude='__pycache__' -cf - -C "$SCRIPT_DIR/gateway" . \
+    | tar -xf - -C "$INSTALL_DIR/gateway"
 elif [[ -f "$SCRIPT_DIR/app.py" ]]; then
-  cp -r "$SCRIPT_DIR/." "$INSTALL_DIR/gateway/"
+  tar --exclude='rust' --exclude='tests' --exclude='__pycache__' -cf - -C "$SCRIPT_DIR" . \
+    | tar -xf - -C "$INSTALL_DIR/gateway"
 else
   echo "ERROR: gateway/ package directory not found next to install.sh" >&2
   exit 1
@@ -129,12 +162,15 @@ elif [[ -d "$SCRIPT_DIR/client-dist" ]]; then
   cp -r "$SCRIPT_DIR/client-dist/." "$INSTALL_DIR/client-dist/"
 fi
 
-if [[ ! -x "$INSTALL_DIR/.venv/bin/python" || "$REINSTALL_DEPS" -eq 1 ]]; then
-  python3 -m venv "$INSTALL_DIR/.venv"
-  "$INSTALL_DIR/.venv/bin/pip" install --upgrade pip
-  "$INSTALL_DIR/.venv/bin/pip" install "fastapi>=0.115.0" "uvicorn[standard]>=0.32.0" "aiosqlite>=0.20.0" "httpx>=0.27.0" "websockets>=13.0"
+if [[ "$GATEWAY_RUNTIME" == "python" ]]; then
+  if [[ ! -x "$INSTALL_DIR/.venv/bin/python" || "$REINSTALL_DEPS" -eq 1 ]]; then
+    python3 -m venv "$INSTALL_DIR/.venv"
+    "$INSTALL_DIR/.venv/bin/pip" install --upgrade pip
+    "$INSTALL_DIR/.venv/bin/pip" install "fastapi>=0.115.0" "uvicorn[standard]>=0.32.0" "aiosqlite>=0.20.0" "httpx>=0.27.0" "websockets>=13.0"
+  fi
 fi
 
+install -m 600 /dev/null "$ENV_FILE"
 cat > "$ENV_FILE" <<EOF
 GATEWAY_ENABLED=true
 GATEWAY_BIND_HOST=${BIND_HOST}
@@ -163,9 +199,17 @@ for old_unit in agent-tunnel-pi-wake.service agent-tunnel-hook.service; do
   fi
 done
 
+if [[ "$GATEWAY_RUNTIME" == "rust" && -n "$RUST_BIN_INSTALLED" ]]; then
+  GATEWAY_EXEC_START="${RUST_BIN_INSTALLED}"
+  GATEWAY_UNIT_ENV="RUST_LOG=info"
+else
+  GATEWAY_EXEC_START="${INSTALL_DIR}/.venv/bin/python -m gateway"
+  GATEWAY_UNIT_ENV="PYTHONPATH=${INSTALL_DIR}"
+fi
+
 cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=agent-tunnel — 24/7 Edge Staging Gateway
+Description=agent-tunnel — 24/7 Edge Staging Gateway (${GATEWAY_RUNTIME})
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -173,9 +217,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
-Environment=PYTHONPATH=${INSTALL_DIR}
+Environment=${GATEWAY_UNIT_ENV}
 EnvironmentFile=${ENV_FILE}
-ExecStart=${INSTALL_DIR}/.venv/bin/python -m gateway
+ExecStart=${GATEWAY_EXEC_START}
 Restart=always
 RestartSec=3
 
@@ -291,13 +335,20 @@ fi
 systemctl --user enable agent-tunnel-gateway.service
 systemctl --user restart agent-tunnel-gateway.service
 
-# Wait briefly for listener readiness (prevents transient 502 right after restart)
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+# Wait briefly for listener readiness (fail loudly if binary crashes instead of printing fake success)
+READY=0
+for _ in $(seq 1 20); do
   if python3 -c "import socket; s=socket.create_connection(('${BIND_HOST}', ${PORT}), 0.2); s.close()" 2>/dev/null; then
+    READY=1
     break
   fi
   sleep 0.2
 done
+if [[ "$READY" -ne 1 ]]; then
+  echo "ERROR: agent-tunnel-gateway (${GATEWAY_RUNTIME}) failed to listen on ${BIND_HOST}:${PORT}" >&2
+  journalctl --user -u agent-tunnel-gateway.service -n 30 --no-pager >&2 || true
+  exit 1
+fi
 
 if command -v tailscale >/dev/null 2>&1; then
   sudo -n tailscale set --operator="$USER" 2>/dev/null || true

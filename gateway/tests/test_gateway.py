@@ -545,3 +545,147 @@ async def test_mirror_sessions_preserve_most_recent_to_most_stale_order(tmp_path
         ]
     finally:
         await store.close()
+
+
+def test_shared_worker_tunnel_protocol_contract_and_runtime_flag() -> None:
+    import sys
+    from config.loader import resolve_gateway_env
+    from gateway.replicator import EPHEMERAL_KINDS
+    from gateway.tunnel import WorkerTunnel
+
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root / "server") not in sys.path:
+        sys.path.insert(0, str(repo_root / "server"))
+    from backend.worker_link import derive_worker_link_ws_url
+
+    schema_path = repo_root / "protocol" / "worker_tunnel.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    constants = schema["constants"]
+    assert constants["endpoint"] == "/internal/worker/link"
+    assert derive_worker_link_ws_url("https://pi.tail.ts.net:8443") == (
+        "wss://pi.tail.ts.net:8443" + constants["endpoint"]
+    )
+    assert float(constants["heartbeat_timeout_sec"]) == WorkerTunnel().heartbeat_timeout_sec
+    assert set(constants["ephemeral_stream_kinds"]) == set(EPHEMERAL_KINDS)
+
+    # Validate all 7 golden fixtures match their $defs required keys
+    for direction in ("gateway_to_worker", "worker_to_gateway"):
+        defs = schema["$defs"][direction]
+        examples = schema["examples"][direction]
+        assert len(examples) == len(defs)
+        for ex in examples:
+            frame_type = ex["type"]
+            assert frame_type in defs
+            for req_key in defs[frame_type]["required"]:
+                assert req_key in ex, f"Missing {req_key} in {direction}.{frame_type}"
+
+    # Default gateway runtime is python; 1-flag flip selects rust
+    env_default = resolve_gateway_env({"gateway": {"enabled": True}})
+    assert env_default["GATEWAY_RUNTIME"] == "python"
+    env_rust = resolve_gateway_env({"gateway": {"enabled": True, "runtime": "rust"}})
+    assert env_rust["GATEWAY_RUNTIME"] == "rust"
+
+
+@pytest.mark.asyncio
+async def test_python_worker_link_to_rust_gateway_binary_e2e(tmp_path: Path) -> None:
+    """Cross-process E2E: real Python WorkerLinkClient -> compiled Rust agent-tunnel-gateway binary."""
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    rust_bin = repo_root / "gateway" / "rust" / "target" / "debug" / "agent-tunnel-gateway"
+    if not rust_bin.is_file():
+        pytest.skip("Rust debug binary not built locally")
+
+    if str(repo_root / "server") not in sys.path:
+        sys.path.insert(0, str(repo_root / "server"))
+    from fastapi import FastAPI
+    from backend.config import Settings
+    from backend.store import EventStore
+    from backend.worker_link import WorkerLinkClient
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        gw_port = s.getsockname()[1]
+
+    env = {
+        **os.environ,
+        "GATEWAY_BIND_HOST": "127.0.0.1",
+        "GATEWAY_BIND_PORT": str(gw_port),
+        "GATEWAY_TOKEN": "cross-e2e-secret",
+        "GATEWAY_REQUIRE_TAILSCALE_HEADER": "true",
+        "GATEWAY_ALLOWED_LOGINS": "alice@example.com",
+        "GATEWAY_STATE_DIR": str(tmp_path / "gw-state"),
+        "RUST_LOG": "warn",
+    }
+    proc = subprocess.Popen([str(rust_bin)], env=env)
+    store = EventStore(tmp_path / "srv.db")
+    await store.open()
+    mini_desktop = FastAPI()
+
+    @mini_desktop.get("/api/v1/fleet")
+    async def _fleet():
+        return {"latest_seq": 1, "sessions": [{"id": "sess_cross1", "title": "Cross E2E", "updated_at": 1700000001.0}], "providers": [], "repos": []}
+
+    @mini_desktop.get("/api/v1/providers")
+    async def _providers():
+        return {"providers": [{"id": "agy"}]}
+
+    @mini_desktop.get("/api/v1/repos")
+    async def _repos():
+        return {"repos": []}
+
+    @mini_desktop.get("/preview/{session_id}/")
+    async def _preview_slash(session_id: str):
+        return {"preview": session_id, "slash": True}
+
+    settings = Settings(
+        home_dir=tmp_path / "srv-home",
+        gateway_base_url=f"http://127.0.0.1:{gw_port}",
+        gateway_token="cross-e2e-secret",
+        require_tailscale_header=False,
+        dev_local_bypass=True,
+        llama_slot0_enabled=False,
+        ntfy_enabled=False,
+    )
+    link = WorkerLinkClient(app=mini_desktop, settings=settings, store=store)
+    try:
+        # Wait for Rust binary to listen
+        gw_base = f"http://127.0.0.1:{gw_port}"
+        async with httpx.AsyncClient(base_url=gw_base, timeout=5.0) as client:
+            for _ in range(40):
+                try:
+                    r = await client.get("/api/v1/health")
+                    if r.status_code == 200:
+                        break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.05)
+
+            link.start()
+            for _ in range(40):
+                r = await client.get("/api/v1/gateway/status", headers={"Tailscale-User-Login": "alice@example.com"})
+                if r.status_code == 200 and r.json().get("worker_state") == "online":
+                    break
+                await asyncio.sleep(0.1)
+
+            st = (await client.get("/api/v1/gateway/status", headers={"Tailscale-User-Login": "alice@example.com"})).json()
+            assert st["worker_state"] == "online"
+            assert st["transport_mode"] == "worker_tunnel"
+            assert st["runtime"] == "rust"
+
+            fl = (await client.get("/api/v1/fleet", headers={"Tailscale-User-Login": "alice@example.com"})).json()
+            assert fl["sessions"][0]["id"] == "sess_cross1"
+
+            pv = await client.get("/preview/sess_cross1/", headers={"Tailscale-User-Login": "alice@example.com"})
+            assert pv.status_code == 200 and pv.json() == {"preview": "sess_cross1", "slash": True}
+    finally:
+        await link.shutdown()
+        await store.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()

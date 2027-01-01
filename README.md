@@ -56,13 +56,16 @@ agent-tunnel/
 │   ├── systemd/                  # Reference systemd unit template
 │   ├── scripts/                  # enable_sleep_wake.sh (RAM-tmpfs VRAM + WoWLAN), enable_tailscale.sh (direct mode)
 │   └── tests/                    # Server & lifecycle pytest suite
+├── protocol/
+│   └── worker_tunnel.json        # Canonical WorkerTunnel WSS JSON frame contract (shared by Python & Rust)
 ├── gateway/                      # 2. GATEWAY — Always-On 24/7 Edge Staging & Routing Tier (Raspberry Pi / LAN)
-│   ├── app.py / routes/          # Single-origin PWA + modular API/WS routes (sessions, worker, power_stream)
+│   ├── rust/                     # Optional Rust gateway (Axum/Tokio/SQLite, single 4.9 MiB ARM64 binary; runtime="rust")
+│   ├── app.py / routes/          # Python fallback runtime (FastAPI/Uvicorn; runtime="python")
 │   ├── store.py / outbox.py      # SQLite WAL read mirror, viz cache, FIFO idempotent command outbox
 │   ├── tunnel.py / transport.py  # Outbound Desktop->Gateway WSS tunnel + unified UpstreamTransport
 │   ├── replicator.py             # Live frame replication & fleet/viz cache sync
 │   ├── worker_fsm.py / wol.py    # Lazy-wake lifecycle FSM + UDP WoL magic packets
-│   ├── install.sh / deploy.sh    # Self-contained systemd + tailscale serve + ntfy installer & SSH deployer
+│   ├── install.sh / deploy.sh    # Self-contained systemd + tailscale serve + ntfy installer & SSH deployer (1-flag runtime flip)
 │   └── tests/                    # Gateway unit, WoL, and real TCP/WSS E2E pytest suite
 ├── client/                       # 3. CLIENT — Mobile/Web PWA (Served by Gateway, Server, or Standalone)
 │   ├── package.json              # Standalone React + Vite + Tailwind + Vitest project
@@ -114,6 +117,9 @@ DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent agy login --no-browser
 ```bash
 # Run all server + gateway + centralized config tests
 uv run pytest -v
+
+# Run Rust gateway integration & protocol conformance tests
+cargo test --manifest-path gateway/rust/Cargo.toml
 
 # Run standalone client unit tests & production build
 npm --prefix client test -- --run && npm --prefix client run build

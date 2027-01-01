@@ -90,6 +90,8 @@ check_local_activity = true
 
 [gateway]
 enabled = true
+# Gateway runtime implementation: "python" (default fallback) or "rust" (low-RAM single binary for Pi/ARM64)
+runtime = "python"
 # Optional SSH target for `./gateway/deploy.sh` (e.g. "pi@192.168.1.10" or "pi@raspberrypi")
 ssh_target = "pi@raspberrypi"
 # Public Tailscale URL of the 24/7 Edge Staging Gateway (hosts PWA, API, WS, /wake)

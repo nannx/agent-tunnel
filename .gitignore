@@ -20,5 +20,6 @@ server/.venv/
 server/.state/
 client/node_modules/
 client/dist/
+gateway/rust/target/
 *.tsbuildinfo
 .DS_Store

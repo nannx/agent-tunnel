@@ -88,6 +88,8 @@ class UpstreamReplicator:
             logger.debug("%s sync skipped: %s", key, exc)
             return None
         if isinstance(data, dict):
+            if key == "fleet" and isinstance(data.get("power"), dict) and "wake_service_token" in data["power"]:
+                data = {**data, "power": {**data["power"], "wake_service_token": None}}
             await self.store.set_meta(key, data)
             return data
         return None
