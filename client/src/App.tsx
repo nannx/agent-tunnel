@@ -3,6 +3,7 @@ import { apiUrl } from './config';
 import { RawInspectorDrawer } from './components/RawInspectorDrawer';
 import { SessionsHome } from './components/SessionsHome';
 import { SessionWorkspace } from './components/SessionWorkspace';
+import { WakingBanner } from './components/WorkerStatusControls';
 import { useEventStream } from './sync/useEventStream';
 import type { GateDecision, LandMode, ProviderType, WorkflowPreset } from './types';
 
@@ -33,8 +34,11 @@ export function App() {
     hydrateSession,
     appendOptimisticUserPrompt,
     removeOptimisticEntry,
+    markOptimisticQueued,
     ensureDesktopAwake,
     wakeAwareFetch,
+    gateway,
+    toggleWakeOnAppOpen,
   } = useEventStream();
 
   const [routeSessionId, setRouteSessionId] = useState<string | null>(() => readRouteSessionId());
@@ -140,13 +144,23 @@ export function App() {
 
   const handleSteer = async (target: string, text: string, hardInterrupt: boolean) => {
     if (!routeSessionId) return;
-    const tempId = appendOptimisticUserPrompt(routeSessionId, target, text, hardInterrupt);
+    const clientCmdId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const tempId = appendOptimisticUserPrompt(
+      routeSessionId,
+      target,
+      text,
+      hardInterrupt,
+      clientCmdId
+    );
     try {
       const res = await wakeAwareFetch(
         `/api/v1/sessions/${routeSessionId}/steer`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': clientCmdId,
+          },
           body: JSON.stringify({ target, text, hard_interrupt: hardInterrupt }),
         },
         'steer_message'
@@ -155,6 +169,10 @@ export function App() {
         removeOptimisticEntry(routeSessionId, tempId);
         reportError(await readErr(res, 'Failed to send message'));
         return;
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.queued && data?.command_id) {
+        markOptimisticQueued(routeSessionId, tempId, data.command_id);
       }
       await refreshFleet();
     } catch (err) {
@@ -370,17 +388,20 @@ export function App() {
           onDeleteSession={() => handleDeleteSession(activeSession.id)}
           onRefreshVisualize={handleRefreshVisualize}
           onInspectRaw={(from_seq, to_seq) => setRawRange({ from_seq, to_seq })}
+          gateway={gateway}
+          onWakeDesktop={handleWakeDesktop}
         />
         <RawInspectorDrawer
           sessionId={activeSession.id}
           range={rawRange}
           onClose={() => setRawRange(null)}
         />
-        {wakeState === 'waking' && (
-          <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 max-w-md w-[92%] rounded-xl border border-amber-500/60 bg-amber-950/95 px-3.5 py-2.5 text-xs text-amber-100 shadow-2xl flex items-center justify-between gap-2">
-            <span>Waking desktop via Raspberry Pi… ({wakeElapsedSec}s) — pending messages will send automatically</span>
-          </div>
-        )}
+        <WakingBanner
+          gateway={gateway}
+          wakeState={wakeState}
+          wakeElapsedSec={wakeElapsedSec}
+          inSession
+        />
         {errorBanner && (
           <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 max-w-md w-[92%] rounded-xl border border-rose-500/60 bg-rose-950/95 px-3.5 py-2.5 text-xs text-rose-100 shadow-2xl flex items-center justify-between gap-2">
             <span>{errorBanner}</span>
@@ -415,12 +436,14 @@ export function App() {
         onWakeDesktop={handleWakeDesktop}
         onSleepNow={handleSleepNow}
         onKeepAwake={handleKeepAwake}
+        gateway={gateway}
+        onToggleWakeOnAppOpen={toggleWakeOnAppOpen}
       />
-      {wakeState === 'waking' && (
-        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 max-w-md w-[92%] rounded-xl border border-amber-500/60 bg-amber-950/95 px-3.5 py-2.5 text-xs text-amber-100 shadow-2xl flex items-center justify-between gap-2">
-          <span>Waking desktop via Raspberry Pi… ({wakeElapsedSec}s)</span>
-        </div>
-      )}
+      <WakingBanner
+        gateway={gateway}
+        wakeState={wakeState}
+        wakeElapsedSec={wakeElapsedSec}
+      />
       {errorBanner && (
         <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 max-w-md w-[92%] rounded-xl border border-rose-500/60 bg-rose-950/95 px-3.5 py-2.5 text-xs text-rose-100 shadow-2xl flex items-center justify-between gap-2">
           <span>{errorBanner}</span>

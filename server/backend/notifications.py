@@ -33,17 +33,22 @@ class NotificationDispatcher:
     async def notify_approval_gate(
         self, session: SessionRecord, gate: ApprovalGateRecord
     ) -> None:
-        base = self.settings.public_base_url.rstrip("/")
+        base = self.settings.effective_notification_base_url
         cmd = gate.target.get("command") or ", ".join(gate.target.get("paths") or []) or gate.kind
         title = f"[{session.title}] @{gate.agent_id} needs approval"
         body = f"{cmd}\n({gate.target.get('policy_reason') or 'Action requires confirmation'})"
 
-        # 1-tap native Android lock-screen HTTP Action Buttons over pure Tailscale auth
+        # 1-tap native Android lock-screen HTTP Action Buttons. ntfy fires a
+        # plain HTTP POST with no Tailscale-User-Login header, so the gateway
+        # accepts these only via the shared X-Gateway-Token (ntfy `headers.*`
+        # action syntax). Without it every tap 401s at the gateway.
+        token = self.settings.gateway_token or self.settings.wake_service_token
+        hdr = f", headers.X-Gateway-Token={token}" if token else ""
         actions = "; ".join(
             [
-                f"http, Approve, {base}/api/v1/gates/{gate.id}/resolve?decision=accept, method=POST, clear=true",
-                f"http, Session OK, {base}/api/v1/gates/{gate.id}/resolve?decision=acceptForSession, method=POST, clear=true",
-                f"http, Deny, {base}/api/v1/gates/{gate.id}/resolve?decision=decline, method=POST, clear=true",
+                f"http, Approve, {base}/api/v1/gates/{gate.id}/resolve?decision=accept, method=POST{hdr}, clear=true",
+                f"http, Session OK, {base}/api/v1/gates/{gate.id}/resolve?decision=acceptForSession, method=POST{hdr}, clear=true",
+                f"http, Deny, {base}/api/v1/gates/{gate.id}/resolve?decision=decline, method=POST{hdr}, clear=true",
             ]
         )
         click_url = f"{base}/?session={session.id}&gate={gate.id}"
@@ -60,7 +65,7 @@ class NotificationDispatcher:
     async def notify_milestone(
         self, session: SessionRecord, title: str, body: str, priority: str = "default"
     ) -> None:
-        base = self.settings.public_base_url.rstrip("/")
+        base = self.settings.effective_notification_base_url
         click_url = f"{base}/?session={session.id}"
         await self._send_ntfy(
             title=f"[{session.title}] {title}",

@@ -43,6 +43,7 @@ class AgentSpec(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
+    session_id: str | None = Field(default=None, pattern=r"^sess_[a-zA-Z0-9_-]{4,32}$")
     title: str | None = Field(default=None, max_length=140)
     mode: SessionMode = "repo"
     repo_path: str | None = None

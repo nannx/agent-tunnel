@@ -1,4 +1,4 @@
-"""Standalone tests for the self-contained `hook/` Wake-on-LAN webhook component."""
+"""Unit tests for the built-in Wake-on-LAN / WoWLAN module (`gateway/wol.py`)."""
 
 from __future__ import annotations
 
@@ -11,16 +11,17 @@ import urllib.request
 
 import pytest
 
-from hook.pi_wake_server import (
+from gateway.wol import (
     WakeAgentConfig,
     WakeServiceState,
     build_magic_packet,
     create_wake_http_server,
     parse_mac_bytes,
+    send_wol_packets,
 )
 
 
-def test_pi_wake_magic_packet_and_http_server(tmp_path: Path) -> None:
+def test_wol_magic_packet_and_standalone_http_server(tmp_path: Path) -> None:
     mac = "aa:bb:cc:dd:ee:01"
     raw = parse_mac_bytes(mac)
     assert len(raw) == 6
@@ -73,7 +74,6 @@ def test_pi_wake_magic_packet_and_http_server(tmp_path: Path) -> None:
             return err.code, dict(err.headers.items()), json.loads(raw_body) if raw_body else None
 
     try:
-        # 1. Strict CORS preflight
         code, hdrs, _ = req(
             "OPTIONS", "/wake", headers={"Origin": "https://my-desktop.example.ts.net"}
         )
@@ -83,7 +83,6 @@ def test_pi_wake_magic_packet_and_http_server(tmp_path: Path) -> None:
         code, _, _ = req("OPTIONS", "/wake", headers={"Origin": "https://evil.example"})
         assert code == 403
 
-        # 2. Auth enforcement
         code, _, _ = req("POST", "/wake")
         assert code == 401
 
@@ -101,7 +100,6 @@ def test_pi_wake_magic_packet_and_http_server(tmp_path: Path) -> None:
         )
         assert code == 403
 
-        # 3. Authorized wake + coalescing
         auth_headers = {
             "Origin": "https://my-desktop.example.ts.net",
             "Tailscale-User-Login": "alice@example.com",
@@ -115,13 +113,11 @@ def test_pi_wake_magic_packet_and_http_server(tmp_path: Path) -> None:
         assert hdrs.get("Access-Control-Allow-Origin") == "https://my-desktop.example.ts.net"
         assert len(sent_calls) == 1
 
-        # Immediate second wake is coalesced within cooldown_sec
         code, _, payload = req("POST", "/wake", headers=auth_headers, body={"reason": "dup"})
         assert code == 200
         assert payload is not None and payload["status"] == "coalesced"
         assert len(sent_calls) == 1
 
-        # 4. Schedule sync persists to state file and appears in /health
         target_epoch = time.time() + 1800
         code, _, payload = req(
             "POST", "/schedule", headers=auth_headers, body={"next_wake_at": target_epoch}
@@ -141,8 +137,6 @@ def test_pi_wake_magic_packet_and_http_server(tmp_path: Path) -> None:
 
 
 def test_send_wol_packets_dual_ports() -> None:
-    from hook.pi_wake_server import send_wol_packets
-
     sent_frames: list[tuple[bytes, tuple[str, int]]] = []
 
     class FakeSocket:

@@ -150,6 +150,17 @@ CREATE TABLE IF NOT EXISTS scheduled_events (
 
 CREATE INDEX IF NOT EXISTS idx_sched_status_run_at ON scheduled_events(status, run_at);
 CREATE INDEX IF NOT EXISTS idx_sched_session ON scheduled_events(session_id, status, run_at);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key TEXT PRIMARY KEY,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_idempotency_created_at ON idempotency_keys(created_at);
 """
 
 
@@ -919,6 +930,50 @@ class EventStore:
             cur = await self.conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             await self.conn.commit()
             return cur.rowcount > 0
+
+    # -----------------------------------------------------------------------
+    # Idempotency Ledger (gateway / retry dedup)
+    # -----------------------------------------------------------------------
+
+    async def get_idempotency_record(self, key: str) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT * FROM idempotency_keys WHERE key = ?", (key,)
+        ) as cur:
+            row = await cur.fetchone()
+            if not row:
+                return None
+            try:
+                response = json.loads(row["response_json"])
+            except (json.JSONDecodeError, TypeError):
+                response = row["response_json"]
+            return {
+                "key": row["key"],
+                "method": row["method"],
+                "path": row["path"],
+                "status_code": int(row["status_code"]),
+                "response": response,
+                "response_json": row["response_json"],
+                "created_at": float(row["created_at"]),
+            }
+
+    async def save_idempotency_record(
+        self, key: str, method: str, path: str, status_code: int, response_body: Any
+    ) -> None:
+        now = time.time()
+        payload = json.dumps(response_body)
+        async with self._write_lock:
+            await self.conn.execute(
+                "DELETE FROM idempotency_keys WHERE created_at < ?", (now - 7 * 86400.0,)
+            )
+            await self.conn.execute(
+                """
+                INSERT OR REPLACE INTO idempotency_keys
+                    (key, method, path, status_code, response_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (key, method, path, int(status_code), payload, now),
+            )
+            await self.conn.commit()
 
     # -----------------------------------------------------------------------
     # Row Mappers

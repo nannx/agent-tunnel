@@ -29,7 +29,6 @@ from backend.models import (
     SteerRequest,
 )
 from backend.scheduler import (
-    MAX_PENDING_SCHEDULES_PER_SESSION,
     WakeupScheduler,
     resolve_master_agent,
     serialize_schedule,
@@ -197,6 +196,12 @@ class SessionHub:
             on_before_emit=self.flush_session_drivers,
         )
         self._shutting_down = False
+        self._stream_epoch: str = uuid.uuid4().hex[:8]
+        self._delta_seq: int = 0
+
+    def _next_delta_seq(self) -> int:
+        self._delta_seq += 1
+        return self._delta_seq
 
     async def _notify_schedule_fired(
         self, session: SessionRecord, schedule: ScheduledEventRecord
@@ -242,7 +247,13 @@ class SessionHub:
     # -----------------------------------------------------------------------
 
     async def create_session(self, req: CreateSessionRequest) -> tuple[SessionRecord, list[AgentRecord]]:
-        session_id = f"sess_{uuid.uuid4().hex[:8]}"
+        if req.session_id:
+            existing = await self.store.get_session(req.session_id)
+            if existing:
+                raise ValueError(f"Session {req.session_id} already exists")
+            session_id = req.session_id
+        else:
+            session_id = f"sess_{uuid.uuid4().hex[:8]}"
         explicit_title = (req.title or "").strip()
         resolved_title = explicit_title[:140] if explicit_title else derive_fallback_title(req.prompt)
 
@@ -1282,6 +1293,8 @@ class SessionHub:
                         "agent_id": agent.id,
                         "provider": agent.provider,
                         "delta": delta,
+                        "delta_seq": self._next_delta_seq(),
+                        "stream_epoch": self._stream_epoch,
                     }
                 )
             return
@@ -1371,13 +1384,25 @@ class SessionHub:
                     },
                 )
             self.store.publish_live_frame(
-                {"kind": "text_clear", "session_id": session.id, "agent_id": agent.id}
+                {
+                    "kind": "text_clear",
+                    "session_id": session.id,
+                    "agent_id": agent.id,
+                    "delta_seq": self._next_delta_seq(),
+                    "stream_epoch": self._stream_epoch,
+                }
             )
         elif event.kind == "turn_complete":
             if self._is_local_gpu(agent.provider):
                 self.gpu_scheduler.release(session.id, agent.id)
             self.store.publish_live_frame(
-                {"kind": "text_clear", "session_id": session.id, "agent_id": agent.id}
+                {
+                    "kind": "text_clear",
+                    "session_id": session.id,
+                    "agent_id": agent.id,
+                    "delta_seq": self._next_delta_seq(),
+                    "stream_epoch": self._stream_epoch,
+                }
             )
             await self.store.update_agent_state(
                 session.id, agent.id, state="IDLE", current_activity="Turn complete"
@@ -1391,7 +1416,13 @@ class SessionHub:
             if self._is_local_gpu(agent.provider):
                 self.gpu_scheduler.release(session.id, agent.id)
             self.store.publish_live_frame(
-                {"kind": "text_clear", "session_id": session.id, "agent_id": agent.id}
+                {
+                    "kind": "text_clear",
+                    "session_id": session.id,
+                    "agent_id": agent.id,
+                    "delta_seq": self._next_delta_seq(),
+                    "stream_epoch": self._stream_epoch,
+                }
             )
             err_text = str(event.payload.get("error", "Error"))
             self._last_errors[(session.id, agent.id)] = err_text

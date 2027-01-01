@@ -35,6 +35,26 @@ def derive_wake_schedule_url(wake_service_url: str | None, override: str | None 
     return raw + "/schedule"
 
 
+def derive_gateway_internal_url(
+    gateway_base_url: str | None, wake_service_url: str | None, subpath: str
+) -> str | None:
+    """Derive a gateway internal-worker URL from gateway base or legacy wake URL."""
+    base: str | None = None
+    if gateway_base_url and str(gateway_base_url).strip():
+        base = str(gateway_base_url).strip().rstrip("/")
+    elif wake_service_url and str(wake_service_url).strip():
+        raw = str(wake_service_url).strip().rstrip("/")
+        if raw.endswith("/wake/schedule"):
+            base = raw[: -len("/wake/schedule")].rstrip("/")
+        elif raw.endswith("/wake"):
+            base = raw[: -len("/wake")].rstrip("/")
+        else:
+            base = raw
+    if not base:
+        return None
+    return f"{base}/internal/worker/{str(subpath).lstrip('/')}"
+
+
 def read_mem_available_gib(meminfo_path: Path = Path("/proc/meminfo")) -> float | None:
     """Parse MemAvailable from Linux /proc/meminfo in GiB."""
     try:
@@ -140,6 +160,7 @@ class PowerManager:
         store: EventStore,
         sleep_inhibitor: SleepInhibitor,
         on_resume: Callable[[], Awaitable[None]] | None = None,
+        on_before_sleep: Callable[[int | None], Awaitable[None]] | None = None,
         http_client: httpx.AsyncClient | None = None,
         now_fn: Callable[[], float] | None = None,
         mono_fn: Callable[[], float] | None = None,
@@ -151,6 +172,7 @@ class PowerManager:
         self.store = store
         self.sleep_inhibitor = sleep_inhibitor
         self.on_resume = on_resume
+        self.on_before_sleep = on_before_sleep
         self._owns_http = http_client is None
         self._http = http_client or httpx.AsyncClient(timeout=3.0)
         self._now = now_fn or time.time
@@ -303,7 +325,8 @@ class PowerManager:
             next_scheduled_wake_at=next_wake_at,
             blockers=blockers,
             wake_service_url=self.settings.wake_service_url,
-            wake_service_token=self.settings.wake_service_token,
+            # Never serialize shared gateway/wake secrets in public power/fleet status payloads.
+            wake_service_token=None,
             vram_preserve=vram_status,
         )
 
@@ -322,13 +345,22 @@ class PowerManager:
 
         rtc_ok = write_rtc_wakealarm(wake_epoch, path=self.settings.power_rtc_wakealarm_path)
         pi_synced = await self._sync_schedule_to_pi(wake_epoch)
+        if self.on_before_sleep is not None:
+            try:
+                await self.on_before_sleep(wake_epoch)
+            except Exception:
+                logger.debug("PowerManager on_before_sleep callback failed", exc_info=True)
+        gateway_notified = await self._post_gateway_internal(
+            "sleeping", {"next_wake_at": wake_epoch}
+        )
         vram = await self._get_cached_vram_status(force=True)
         logger.info(
-            "Pre-sleep prepared: next_due=%s wake_epoch=%s rtc_ok=%s pi_synced=%s tmpfs_mounted=%s",
+            "Pre-sleep prepared: next_due=%s wake_epoch=%s rtc_ok=%s pi_synced=%s gateway_notified=%s tmpfs_mounted=%s",
             next_due,
             wake_epoch,
             rtc_ok,
             pi_synced,
+            gateway_notified,
             vram.tmpfs_mounted,
         )
         return {
@@ -336,6 +368,7 @@ class PowerManager:
             "wake_epoch": wake_epoch,
             "rtc_armed": rtc_ok,
             "pi_synced": pi_synced,
+            "gateway_notified": bool(gateway_notified),
             "vram_preserve": vram.model_dump(),
         }
 
@@ -350,11 +383,41 @@ class PowerManager:
             "System resume detected; holding wake grace lock for %ds",
             self.settings.power_wake_grace_sec,
         )
+        try:
+            await self.notify_gateway_hello("resume")
+        except Exception:
+            logger.debug("Gateway hello on resume failed", exc_info=True)
         if self.on_resume is not None:
             try:
                 await self.on_resume()
             except Exception:
                 logger.exception("Error in PowerManager on_resume callback")
+
+    async def notify_gateway_hello(self, reason: str = "resume") -> bool:
+        """Notify the 24/7 gateway that this worker is awake (best-effort, never raises)."""
+        return await self._post_gateway_internal(
+            "hello", {"reason": reason, "latest_seq": self.store.latest_seq}
+        )
+
+    async def _post_gateway_internal(self, subpath: str, payload: dict[str, Any]) -> bool:
+        """POST to the gateway internal worker endpoint; False on error or when unconfigured."""
+        gateway_base = self.settings.gateway_base_url
+        if not gateway_base or not gateway_base.strip():
+            return False
+        url = derive_gateway_internal_url(gateway_base, self.settings.wake_service_url, subpath)
+        if not url:
+            return False
+        headers = {"Content-Type": "application/json"}
+        token = self.settings.gateway_token or self.settings.wake_service_token
+        if token:
+            headers["X-Gateway-Token"] = token
+            headers["X-Wake-Token"] = token
+        try:
+            res = await self._http.post(url, json=payload, headers=headers, timeout=2.0)
+            return res.status_code < 400
+        except httpx.HTTPError as exc:
+            logger.debug("Gateway internal post %s skipped (%s): %s", url, subpath, exc)
+            return False
 
     async def request_sleep_now(self, *, force: bool = False) -> dict[str, Any]:
         """Manually sleep the desktop (used by POST /api/v1/power/sleep)."""

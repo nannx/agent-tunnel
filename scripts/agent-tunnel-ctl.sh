@@ -242,7 +242,6 @@ Environment=AGENT_TUNNEL_CONFIG=$REPO_ROOT/agent-tunnel.toml
 Environment=AGENT_TUNNEL_HOME=$STATE_DIR
 Environment=AGENT_TUNNEL_BIND_HOST=127.0.0.1
 Environment=AGENT_TUNNEL_BIND_PORT=$bind_port
-Environment=AGENT_TUNNEL_NTFY_BASE_URL=http://127.0.0.1:2586
 ExecStart=$server_exec_start
 Restart=always
 RestartSec=3
@@ -263,8 +262,28 @@ EOF
   local tailscale_configured="false"
 
   # Optional Step 3b: Render companion self-contained ntfy unit if .state/bin/ntfy is installed
+  # (skip when the 24/7 Edge Gateway already hosts ntfy via [gateway].ntfy_base_url)
+  local gateway_handles_ntfy="false"
+  if [[ -f "$REPO_ROOT/agent-tunnel.toml" && -f "$REPO_ROOT/config/loader.py" ]]; then
+    gateway_handles_ntfy="$(python3 - "$REPO_ROOT/agent-tunnel.toml" "$REPO_ROOT" <<'PY' 2>/dev/null || echo false
+import sys
+sys.path.insert(0, sys.argv[2])
+from config.loader import load_central_config, _merged_gateway_section
+cfg = load_central_config(sys.argv[1])
+gw = _merged_gateway_section(cfg)
+ok = (
+    bool(gw.get("enabled", False))
+    and bool(gw.get("gateway_enabled", False))
+    and bool(str(gw.get("ntfy_base_url") or "").strip())
+)
+print("true" if ok else "false")
+PY
+)"
+  fi
   local rendered_ntfy_unit=""
-  if [[ -x "$STATE_DIR/bin/ntfy" ]]; then
+  if [[ "$gateway_handles_ntfy" == "true" ]]; then
+    log "Skipping desktop $NTFY_UNIT_NAME (hosted 24/7 on [gateway].ntfy_base_url)"
+  elif [[ -x "$STATE_DIR/bin/ntfy" ]]; then
     rendered_ntfy_unit="$STATE_DIR/systemd/$NTFY_UNIT_NAME"
     cat > "$STAGING_DIR/$NTFY_UNIT_NAME" <<EOF
 [Unit]
@@ -374,6 +393,11 @@ EOF
   fi
 
   # Step 8: Atomically commit install manifest (marks transaction committed)
+  if [[ "$systemd_enabled" == "false" ]] && should_use_systemctl "$systemd_dir" "$no_systemctl"; then
+    if systemctl --user is-enabled "$UNIT_NAME" >/dev/null 2>&1; then
+      systemd_enabled="true"
+    fi
+  fi
   if [[ "$tailscale_configured" == "false" && -f "$MANIFEST_PATH" ]]; then
     local prev_ts
     prev_ts="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("tailscale_configured", False)).lower())' "$MANIFEST_PATH" 2>/dev/null || echo false)"
@@ -507,7 +531,7 @@ EOF
     log "Purging build artifacts (.venv, client/node_modules, client/dist, .pytest_cache, *.tsbuildinfo)..."
     rm -rf "$REPO_ROOT/.venv" "$REPO_ROOT/server/.venv" "$REPO_ROOT/client/node_modules" "$REPO_ROOT/client/dist" "$REPO_ROOT/.pytest_cache"
     rm -f "$REPO_ROOT/client/"*.tsbuildinfo
-    find "$REPO_ROOT/server" "$REPO_ROOT/hook" "$REPO_ROOT/config" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
+    find "$REPO_ROOT/server" "$REPO_ROOT/gateway" "$REPO_ROOT/config" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
   fi
 
   # 6. Post-uninstall verification audit
@@ -574,24 +598,27 @@ cmd_deploy() {
   local target="${1:-all}"
   shift || true
   case "$target" in
-    server) exec "$REPO_ROOT/server/deploy.sh" "$@" ;;
-    hook)   exec "$REPO_ROOT/hook/deploy.sh" "$@" ;;
-    client) exec "$REPO_ROOT/client/deploy.sh" "$@" ;;
+    server)       exec "$REPO_ROOT/server/deploy.sh" "$@" ;;
+    gateway|hook) exec "$REPO_ROOT/gateway/deploy.sh" "$@" ;;
+    client)       exec "$REPO_ROOT/client/deploy.sh" "$@" ;;
     all)
       "$REPO_ROOT/client/deploy.sh"
       "$REPO_ROOT/server/deploy.sh" --skip-deps "$@"
-      local hook_enabled="true"
+      local gw_enabled="true"
       if [[ -f "$REPO_ROOT/agent-tunnel.toml" && -f "$REPO_ROOT/config/loader.py" ]]; then
-        hook_enabled="$(python3 "$REPO_ROOT/config/loader.py" --config "$REPO_ROOT/agent-tunnel.toml" --get hook.enabled 2>/dev/null || echo true)"
+        gw_enabled="$(python3 "$REPO_ROOT/config/loader.py" --config "$REPO_ROOT/agent-tunnel.toml" --get gateway.enabled 2>/dev/null || true)"
+        if [[ -z "$gw_enabled" ]]; then
+          gw_enabled="$(python3 "$REPO_ROOT/config/loader.py" --config "$REPO_ROOT/agent-tunnel.toml" --get hook.enabled 2>/dev/null || echo true)"
+        fi
       fi
-      if [[ "${hook_enabled,,}" != "false" && "$hook_enabled" != "0" ]]; then
-        "$REPO_ROOT/hook/deploy.sh"
+      if [[ "${gw_enabled,,}" != "false" && "$gw_enabled" != "0" ]]; then
+        "$REPO_ROOT/gateway/deploy.sh"
       else
-        log "Skipping hook/ deployment ([hook].enabled = false)"
+        log "Skipping gateway/ deployment ([gateway].enabled = false)"
       fi
       ;;
     *)
-      err "Unknown deploy target: $target (expected: server | hook | client | all)"
+      err "Unknown deploy target: $target (expected: server | gateway | client | all)"
       return 2
       ;;
   esac
@@ -799,7 +826,7 @@ agent-tunnel centralized controller
 Commands:
   install [opts]         Atomically install deps, build client, link systemd & CLI shim
   uninstall [opts]       Atomically stop service, prune Git worktrees, remove symlinks & .state/
-  deploy [server|hook|client|all]  Deploy individual component(s) using centralized agent-tunnel.toml
+  deploy [server|gateway|client|all]  Deploy individual component(s) using centralized agent-tunnel.toml
   llm [list|use|cmd|start|stop|restart|status|logs]
                          Manage and swap config-driven local GPU models
   audit                  Report exact centralized state & external symlink footprint

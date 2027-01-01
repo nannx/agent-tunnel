@@ -3,6 +3,7 @@ import type {
   ApprovalGateRecord,
   DesktopWakeState,
   GateDecision,
+  GatewayStatus,
   LocalGpuSnapshot,
   PowerStatusSnapshot,
   ProviderDescriptor,
@@ -12,6 +13,7 @@ import type {
 } from '../types';
 import { AttentionQueue } from './AttentionQueue';
 import { ProviderQuotaDashboard } from './ProviderQuotaDashboard';
+import { WorkerStatusControls } from './WorkerStatusControls';
 import { localAgentMeta } from '../utils/providerMeta';
 
 interface Props {
@@ -41,6 +43,8 @@ interface Props {
   onWakeDesktop?: () => Promise<void>;
   onSleepNow?: () => Promise<void>;
   onKeepAwake?: (durationSec: number | null) => Promise<void>;
+  gateway?: GatewayStatus | null;
+  onToggleWakeOnAppOpen?: (enabled: boolean) => Promise<void>;
 }
 
 function relativeTime(ts?: number): string {
@@ -72,6 +76,8 @@ export function SessionsHome({
   onWakeDesktop,
   onSleepNow,
   onKeepAwake,
+  gateway,
+  onToggleWakeOnAppOpen,
 }: Props) {
   const [showNew, setShowNew] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
@@ -141,60 +147,20 @@ export function SessionsHome({
                 {localGpu.queued.length > 0 ? ` +${localGpu.queued.length}q` : ''}
               </span>
             )}
-            {wakeState === 'waking' ? (
-              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/35 animate-pulse">
-                waking {wakeElapsedSec}s
-              </span>
-            ) : !connected && canWake && onWakeDesktop ? (
-              <button
-                type="button"
-                onClick={() => void onWakeDesktop()}
-                className="px-2.5 py-1 rounded-full bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 font-sans font-semibold"
-              >
-                Wake PC
-              </button>
-            ) : (
-              <>
-                {power?.keep_awake_until && onKeepAwake ? (
-                  <button
-                    type="button"
-                    onClick={() => void onKeepAwake(null)}
-                    title="Click to release Keep Awake override"
-                    className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-500/40"
-                  >
-                    hold ✕
-                  </button>
-                ) : (
-                  <>
-                    {sleepInhibited && (
-                      <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                        awake
-                      </span>
-                    )}
-                    {connected && power?.auto_sleep_enabled && onKeepAwake && (
-                      <button
-                        type="button"
-                        onClick={() => void onKeepAwake(3600)}
-                        title="Keep desktop awake for 1 hour"
-                        className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
-                      >
-                        +1h
-                      </button>
-                    )}
-                  </>
-                )}
-                {connected && onSleepNow && (power?.auto_sleep_enabled || canWake) && (
-                  <button
-                    type="button"
-                    onClick={() => void onSleepNow()}
-                    title="Put desktop to sleep now (llama-server stays warm in RAM)"
-                    className="px-2 py-0.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
-                  >
-                    Sleep
-                  </button>
-                )}
-              </>
-            )}
+            <WorkerStatusControls
+              variant="full"
+              connected={connected}
+              gateway={gateway}
+              power={power}
+              sleepInhibited={sleepInhibited}
+              wakeState={wakeState}
+              wakeElapsedSec={wakeElapsedSec}
+              canWake={canWake}
+              onWakeDesktop={onWakeDesktop}
+              onSleepNow={onSleepNow}
+              onKeepAwake={onKeepAwake}
+              onToggleWakeOnAppOpen={onToggleWakeOnAppOpen}
+            />
             <button
               type="button"
               onClick={() => setShowNew((v) => !v)}
@@ -364,6 +330,11 @@ export function SessionsHome({
                       >
                         {s.state}
                       </span>
+                      {s.provisional && (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/45 text-[10px] font-semibold">
+                          Queued · waking PC
+                        </span>
+                      )}
                       {s.yolo_mode && (
                         <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/45 text-[10px] font-semibold">
                           ⚡ YOLO

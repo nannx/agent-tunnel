@@ -37,6 +37,21 @@ function providerBadge(provider?: string): string {
   return providerBadgeClass(provider);
 }
 
+function deliveryStatusLabel(state?: ChatEntry['delivery_state']): string {
+  switch (state) {
+    case 'queued':
+      return 'Queued · waking PC…';
+    case 'sending':
+      return 'Delivering…';
+    case 'delivered':
+      return 'Delivered';
+    case 'failed':
+      return 'Failed to deliver';
+    default:
+      return 'Sending…';
+  }
+}
+
 function fmtTime(ts?: number): string {
   if (!ts) return '';
   try {
@@ -563,13 +578,13 @@ export function ChatPane({
         {/* Optimistic In-Flight User Prompts (always rendered AFTER live streaming replies) */}
         {optimisticEntries.map((entry) => (
           <div key={entry.seq_id} className="flex justify-end">
-            <div className="max-w-[88%] rounded-2xl rounded-br-sm px-3.5 py-2.5 shadow-sm space-y-1 bg-indigo-600/80 text-white">
+            <div className={`max-w-[88%] rounded-2xl rounded-br-sm px-3.5 py-2.5 shadow-sm space-y-1 text-white ${entry.delivery_state === 'failed' ? 'bg-rose-600/80' : 'bg-indigo-600/80'}`}>
               <div className="flex items-center justify-between gap-3 text-[11px] text-indigo-100/85">
                 <span className="font-semibold">
                   You → {entry.target || '@session'}
                   {entry.hard_interrupt ? ' · Interrupt' : ''}
                 </span>
-                <span className="opacity-80">Sending…</span>
+                <span className="opacity-80">{deliveryStatusLabel(entry.delivery_state)}</span>
               </div>
               <div className="text-sm whitespace-pre-wrap leading-relaxed break-words">
                 {entry.text}

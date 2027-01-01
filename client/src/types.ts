@@ -1,3 +1,17 @@
+export type WorkerState = 'online' | 'sleeping' | 'waking' | 'degraded';
+
+export interface GatewayStatus {
+  enabled: boolean;
+  worker_state: WorkerState;
+  worker_last_seen_at?: number | null;
+  wake_elapsed_sec: number;
+  queued_commands: number;
+  wake_on_app_open: boolean;
+  next_wake_at?: number | null;
+  total_wakes?: number;
+  last_wake_at?: number | null;
+}
+
 export type ProviderType = string;
 
 export interface ProviderDescriptor {
@@ -55,6 +69,7 @@ export interface SessionRecord {
   created_at?: number;
   updated_at: number;
   agents?: AgentRecord[];
+  provisional?: boolean;
 }
 
 export interface ApprovalGateRecord {
@@ -130,6 +145,8 @@ export interface ChatEntry {
   optimistic?: boolean;
   /** Max persisted seq_id present when this optimistic message was queued, so duplicate texts match cleanly. */
   after_seq?: number;
+  delivery_state?: 'queued' | 'sending' | 'delivered' | 'failed';
+  command_id?: string;
 }
 
 export interface A2uiComponentNode {
@@ -225,6 +242,7 @@ export interface FleetSnapshot {
   pending_gates: ApprovalGateRecord[];
   pending_schedules?: ScheduledEventRecord[];
   sessions: SessionRecord[];
+  gateway?: GatewayStatus;
 }
 
 export type ProviderQuotaStatus =

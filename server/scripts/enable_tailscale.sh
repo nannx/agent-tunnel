@@ -18,8 +18,36 @@ MANIFEST_PATH="$STATE_DIR/install-manifest.json"
 ENV_FILE="$REPO_ROOT/.env"
 PORT="${AGENT_TUNNEL_BIND_PORT:-8443}"
 NTFY_PORT="${AGENT_TUNNEL_NTFY_PORT:-2586}"
+FORCE_ENABLE=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --force) FORCE_ENABLE=1; shift ;;
+    -h|--help)
+      echo "Usage: $0 [--force]"
+      echo "  Configures direct desktop 'tailscale serve' HTTPS exposure."
+      echo "  When [gateway].enabled = true, desktop runs as a pure-compute loopback worker"
+      echo "  connected via outbound WorkerTunnel; pass --force only if you also want direct access."
+      exit 0
+      ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
 
 log() { printf '[agent-tunnel/tailscale] %s\n' "$*"; }
+
+CONFIG_FILE="${AGENT_TUNNEL_CONFIG:-$REPO_ROOT/agent-tunnel.toml}"
+LOADER="${REPO_ROOT}/config/loader.py"
+if [[ "$FORCE_ENABLE" -eq 0 && -f "$CONFIG_FILE" && -f "$LOADER" ]] && command -v python3 >/dev/null 2>&1; then
+  _gw_enabled="$(python3 "$LOADER" --config "$CONFIG_FILE" --get gateway.enabled 2>/dev/null || true)"
+  if [[ "${_gw_enabled,,}" == "true" || "$_gw_enabled" == "1" ]]; then
+    echo "ERROR: [gateway].enabled = true in ${CONFIG_FILE}." >&2
+    echo "In 24/7 Edge Gateway mode, desktop runs as a pure-compute loopback worker (outbound WorkerTunnel)" >&2
+    echo "and does NOT need inbound Tailscale Serve exposure on desktop." >&2
+    echo "Re-run with --force if you intentionally want direct desktop Tailscale Serve." >&2
+    exit 1
+  fi
+fi
 
 if ! command -v tailscale >/dev/null 2>&1; then
   log "Installing Tailscale via official installer (sudo password required)..."

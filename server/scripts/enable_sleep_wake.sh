@@ -11,7 +11,7 @@ set -Eeuo pipefail
 #
 # Usage:
 #   sudo ./server/scripts/enable_sleep_wake.sh \
-#     --wake-url "https://wake-hook.your-tailnet.ts.net/wake" \
+#     --wake-url "https://raspberrypi.your-tailnet.ts.net:8443" \
 #     --idle-timeout 1800
 #
 # Revert cleanly:
@@ -40,8 +40,13 @@ if [[ -f "$CONFIG_FILE" && -f "$LOADER" ]] && command -v python3 >/dev/null 2>&1
   _v="$(python3 "$LOADER" --config "$CONFIG_FILE" --get server.power.vram_tmpfs_path || true)"; [[ -n "$_v" ]] && TMPFS_PATH="$_v"
   _v="$(python3 "$LOADER" --config "$CONFIG_FILE" --get server.power.vram_tmpfs_size || true)"; [[ -n "$_v" ]] && TMPFS_SIZE="$_v"
   _v="$(python3 "$LOADER" --config "$CONFIG_FILE" --get server.power.idle_timeout_sec || true)"; [[ -n "$_v" ]] && IDLE_TIMEOUT="$_v"
-  _v="$(python3 "$LOADER" --config "$CONFIG_FILE" --get hook.public_url || true)"; [[ -n "$_v" ]] && WAKE_URL="$_v"
-  _v="$(python3 "$LOADER" --config "$CONFIG_FILE" --get hook.wake_token || true)"; [[ -n "$_v" ]] && WAKE_TOKEN="$_v"
+  _v="$(python3 "$LOADER" --config "$CONFIG_FILE" --get gateway.public_url || true)"
+  [[ -z "$_v" ]] && _v="$(python3 "$LOADER" --config "$CONFIG_FILE" --get gateway.gateway_url || true)"
+  [[ -z "$_v" ]] && _v="$(python3 "$LOADER" --config "$CONFIG_FILE" --get hook.public_url || true)"
+  [[ -n "$_v" ]] && WAKE_URL="$_v"
+  _v="$(python3 "$LOADER" --config "$CONFIG_FILE" --get gateway.token || true)"
+  [[ -z "$_v" ]] && _v="$(python3 "$LOADER" --config "$CONFIG_FILE" --get hook.wake_token || true)"
+  [[ -n "$_v" ]] && WAKE_TOKEN="$_v"
 fi
 
 LEGACY_MODPROBE_FILE="/etc/modprobe.d/99-agent-tunnel-nvidia-vram.conf"
@@ -305,7 +310,13 @@ text = replace_in_section(text, "server.power", "idle_timeout_sec", str(int(idle
 text = replace_in_section(text, "server.power", "vram_tmpfs_path", f'"{tmpfs_path}"')
 text = replace_in_section(text, "server.power", "vram_tmpfs_size", f'"{tmpfs_size}"')
 if wake_url:
-    text = replace_in_section(text, "hook", "public_url", f'"{wake_url}"')
+    if re.search(r"(?m)^\[gateway\]\s*$", text):
+        gw_url = wake_url.rstrip("/")
+        if gw_url.endswith("/wake"):
+            gw_url = gw_url[: -len("/wake")].rstrip("/")
+        text = replace_in_section(text, "gateway", "public_url", f'"{gw_url}"')
+    else:
+        text = replace_in_section(text, "hook", "public_url", f'"{wake_url}"')
 cfg_path.write_text(text, encoding="utf-8")
 PY
   chown "${TARGET_USER}:${TARGET_USER}" "$CONFIG_FILE" 2>/dev/null || true

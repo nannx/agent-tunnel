@@ -16,7 +16,6 @@ Environment=AGENT_TUNNEL_CONFIG=%h/agent-tunnel/agent-tunnel.toml
 Environment=AGENT_TUNNEL_HOME=%h/agent-tunnel/.state
 Environment=AGENT_TUNNEL_BIND_HOST=127.0.0.1
 Environment=AGENT_TUNNEL_BIND_PORT=8443
-Environment=AGENT_TUNNEL_NTFY_BASE_URL=http://127.0.0.1:2586
 ExecStart=%h/agent-tunnel/.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8443 --timeout-graceful-shutdown 5
 Restart=always
 RestartSec=3

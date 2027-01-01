@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 # Standalone build & deploy script for the `client/` PWA component.
-# Reads centralized `agent-tunnel.toml` to emit `public/runtime-config.json` (connecting client -> server & hook),
+# Reads centralized `agent-tunnel.toml` to emit `public/runtime-config.json` (connecting client -> server & gateway),
 # builds `client/dist/`, and optionally deploys to a remote static host (`--target user@host:/path`).
 #
 # Usage:

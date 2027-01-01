@@ -1,10 +1,11 @@
 # `client/` — Mobile/Web PWA Client Component
 
-Self-contained React + TypeScript + Vite + Tailwind mobile-first PWA featuring real-time WebSocket `Chat`, Git-versioned `Visualize` pane, offline Service Worker shell caching (`public/sw.js`), and automatic `hook/` wake-on-message queuing.
+Self-contained React + TypeScript + Vite + Tailwind mobile-first PWA featuring real-time WebSocket `Chat`, Git-versioned `Visualize` pane, offline Service Worker shell caching (`public/sw.js`), and seamless 24/7 `gateway/` staging (plus direct-mode fallback).
 
 ## Isolation & Deployment Modes
-1. **Bundled (same-origin with `server/`):** Leave `[client].server_url = ""` in `agent-tunnel.toml`. `server/` serves `client/dist/` directly.
-2. **Standalone (different host/origin):** Set `[client].server_url = "https://your-server.ts.net"` and `[client].public_url = "https://your-client-host"` in `agent-tunnel.toml`. `server/` automatically allows CORS from `client.public_url`, and `client/deploy.sh` writes `runtime-config.json` into `dist/`.
+1. **Served by `gateway/` (recommended 24/7 mode):** Leave `[client].server_url = ""` in `agent-tunnel.toml`. `./gateway/deploy.sh --build-client` serves `client/dist/` directly from the always-on gateway.
+2. **Bundled with `server/` (direct mode):** Leave `[client].server_url = ""`. `server/` serves `client/dist/` directly.
+3. **Standalone (different host/origin):** Set `[client].server_url` and `[client].public_url` in `agent-tunnel.toml`. `server/` and `gateway/` automatically allow CORS from `client.public_url`, and `client/deploy.sh` writes `runtime-config.json` into `dist/`.
 
 ## Build & Deploy
 ```bash

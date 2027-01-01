@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Zero-dependency centralized TOML configuration loader for server, hook, and client.
+"""Zero-dependency centralized TOML configuration loader for server, gateway, and client.
 
 Uses Python 3.11+ stdlib `tomllib` so it runs identically on desktop servers, Raspberry Pi
-hooks, and CI/build hosts without installing third-party packages.
+gateways, and CI/build hosts without installing third-party packages.
 
 CLI usage:
-  python3 config/loader.py --config agent-tunnel.toml --component hook --format env
+  python3 config/loader.py --config agent-tunnel.toml --component gateway --format env
   python3 config/loader.py --config agent-tunnel.toml --component client --format json
   python3 config/loader.py --config agent-tunnel.toml --component server --format env
-  python3 config/loader.py --config agent-tunnel.toml --get hook.ssh_target
+  python3 config/loader.py --config agent-tunnel.toml --get gateway.ssh_target
 """
 
 from __future__ import annotations
@@ -297,6 +297,36 @@ def resolve_llama_launch_spec(
     }
 
 
+def _merged_gateway_section(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return effective gateway/hook config dict (first-class `[gateway]` overrides `[hook]`)."""
+    hook = cfg.get("hook") if isinstance(cfg.get("hook"), dict) else {}
+    gw = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
+    if not gw:
+        return dict(hook)
+    merged = dict(hook)
+    merged.update(gw)
+    if "enabled" in gw and "gateway_enabled" not in gw:
+        merged["gateway_enabled"] = bool(gw["enabled"])
+    return merged
+
+
+def derive_gateway_base_url(hook: dict[str, Any]) -> str:
+    """Derive gateway base URL: explicit `gateway_url`, else strip `/wake` from `public_url` when enabled."""
+    gw = str(hook.get("gateway_url") or "").strip()
+    if gw:
+        return gw.rstrip("/")
+    if hook.get("gateway_enabled"):
+        pub = str(hook.get("public_url") or "").strip().rstrip("/")
+        if pub.endswith("/wake"):
+            return pub[: -len("/wake")].rstrip("/")
+        return pub
+    return ""
+
+
+# Backwards-compatible alias
+_derive_gateway_base_url = derive_gateway_base_url
+
+
 def resolve_server_env(cfg: dict[str, Any]) -> dict[str, str]:
     """Flatten centralized config into `AGENT_TUNNEL_*` environment values for `server/`."""
     net = cfg.get("network") or {}
@@ -382,21 +412,33 @@ def resolve_server_env(cfg: dict[str, Any]) -> dict[str, str]:
     put("AGENT_TUNNEL_POWER_VRAM_RAM_HEADROOM_GIB", pwr.get("vram_ram_headroom_gib"))
     put("AGENT_TUNNEL_POWER_CHECK_LOCAL_ACTIVITY", pwr.get("check_local_activity"))
 
-    if hook.get("enabled", True):
-        put("AGENT_TUNNEL_WAKE_SERVICE_URL", hook.get("public_url"))
-        put("AGENT_TUNNEL_WAKE_SERVICE_TOKEN", hook.get("wake_token"))
+    gw_sec = _merged_gateway_section(cfg)
+    if gw_sec.get("enabled", True):
+        gw_base = derive_gateway_base_url(gw_sec)
+        wake_url = hook.get("public_url") or (f"{gw_base}/wake" if gw_base else None)
+        put("AGENT_TUNNEL_WAKE_SERVICE_URL", wake_url)
+        put("AGENT_TUNNEL_WAKE_SERVICE_TOKEN", gw_sec.get("token") or gw_sec.get("wake_token"))
+
+    if gw_sec.get("enabled", True) and gw_sec.get("gateway_enabled", False):
+        gateway_base = derive_gateway_base_url(gw_sec)
+        if gateway_base:
+            put("AGENT_TUNNEL_GATEWAY_BASE_URL", gateway_base)
+            put("AGENT_TUNNEL_NOTIFICATION_PUBLIC_BASE_URL", gateway_base)
+        put("AGENT_TUNNEL_GATEWAY_TOKEN", gw_sec.get("token") or gw_sec.get("wake_token"))
+        if str(gw_sec.get("ntfy_base_url") or "").strip():
+            put("AGENT_TUNNEL_NTFY_BASE_URL", gw_sec.get("ntfy_base_url"))
 
     return env
 
 
-def resolve_hook_env(cfg: dict[str, Any]) -> dict[str, str]:
-    """Flatten centralized config into `WAKE_*` environment values for `hook/`."""
+def resolve_gateway_env(cfg: dict[str, Any]) -> dict[str, str]:
+    """Flatten centralized config into `GATEWAY_*` (and compat `WAKE_*`) env values for `gateway/`."""
     net = cfg.get("network") or {}
     srv = cfg.get("server") or {}
-    hook = cfg.get("hook") or {}
+    gw_sec = _merged_gateway_section(cfg)
     cli = cfg.get("client") or {}
 
-    origins = _str_list(hook.get("allowed_origins"))
+    origins = _str_list(gw_sec.get("allowed_origins"))
     srv_pub = str(srv.get("public_url") or "").strip().rstrip("/")
     cli_pub = str(cli.get("public_url") or "").strip().rstrip("/")
     if srv_pub:
@@ -405,37 +447,70 @@ def resolve_hook_env(cfg: dict[str, Any]) -> dict[str, str]:
         origins.append(cli_pub)
     origins = _dedupe(origins)
 
-    broadcasts = _str_list(hook.get("broadcast_addrs")) or ["255.255.255.255"]
+    broadcasts = _str_list(gw_sec.get("broadcast_addrs")) or ["255.255.255.255"]
     login = str(net.get("tailnet_login") or "").strip()
+    token = str(gw_sec.get("token") or gw_sec.get("wake_token") or "")
+
+    def _bool_str(val: Any) -> str:
+        try:
+            return "true" if _to_bool(val, False) else "false"
+        except ValueError:
+            return "true" if bool(val) else "false"
 
     return {
-        "WAKE_BIND_HOST": str(hook.get("bind_host") or "127.0.0.1"),
-        "WAKE_BIND_PORT": str(hook.get("bind_port") or 8787),
-        "WAKE_TAILSCALE_PATH": str(hook.get("tailscale_path") or "/wake"),
-        "WAKE_SSH_TARGET": str(hook.get("ssh_target") or ""),
+        "WAKE_BIND_HOST": str(gw_sec.get("bind_host") or "127.0.0.1"),
+        "WAKE_BIND_PORT": str(gw_sec.get("bind_port") or 8787),
+        "WAKE_TAILSCALE_PORT": str(gw_sec.get("tailscale_port") or 443),
+        "WAKE_TAILSCALE_PATH": str(gw_sec.get("tailscale_path") or "/wake"),
+        "WAKE_SSH_TARGET": str(gw_sec.get("ssh_target") or ""),
         "WAKE_DESKTOP_MACS": ",".join(_str_list(srv.get("macs"))),
         "WAKE_BROADCAST_ADDRS": ",".join(broadcasts),
         "WAKE_DESKTOP_IP": str(srv.get("lan_ip") or ""),
         "WAKE_ALLOWED_ORIGINS": ",".join(origins),
         "WAKE_ALLOWED_LOGINS": login,
         "WAKE_REQUIRE_TAILSCALE_HEADER": "true",
-        "WAKE_TOKEN": str(hook.get("wake_token") or ""),
+        "WAKE_TOKEN": token,
+        "GATEWAY_ENABLED": _bool_str(gw_sec.get("gateway_enabled", False)),
+        "GATEWAY_WAKE_ON_APP_OPEN": _bool_str(gw_sec.get("wake_on_app_open", False)),
+        "GATEWAY_UPSTREAM_URL": str(gw_sec.get("upstream_url") or srv.get("public_url") or "").strip(),
+        "GATEWAY_PUBLIC_URL": derive_gateway_base_url(gw_sec),
+        "GATEWAY_TOKEN": token,
+        "GATEWAY_NTFY_BASE_URL": str(gw_sec.get("ntfy_base_url") or "").strip(),
     }
 
 
+# Backwards-compatible alias for legacy callers/tests
+resolve_hook_env = resolve_gateway_env
+
+
 def resolve_client_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Build runtime JSON config for `client/` (supports both same-origin and standalone deploys)."""
+    """Build runtime JSON config for `client/` (supports gateway, same-origin, and standalone deploys)."""
     hook = cfg.get("hook") or {}
+    gw_sec = _merged_gateway_section(cfg)
     cli = cfg.get("client") or {}
     server_url = str(cli.get("server_url") or "").strip().rstrip("/")
-    wake_url = str(cli.get("wake_url") or (hook.get("public_url") if hook.get("enabled", True) else "") or "").strip()
-    wake_token = str(hook.get("wake_token") or "").strip() or None
+    gw_base = derive_gateway_base_url(gw_sec)
+    default_wake = (
+        str(hook.get("public_url") or "").strip()
+        or (f"{gw_base}/wake" if gw_base else "")
+    ) if gw_sec.get("enabled", True) else ""
+    wake_url = str(cli.get("wake_url") or default_wake or "").strip()
+    gateway_enabled = bool(gw_sec.get("gateway_enabled", False))
+    # Never expose master GATEWAY_TOKEN in client runtime-config.json when gateway mode is active;
+    # gateway clients authenticate via Tailscale-User-Login and wake via /api/v1/gateway/wake.
+    wake_token = (
+        None
+        if gateway_enabled
+        else (str(gw_sec.get("token") or gw_sec.get("wake_token") or "").strip() or None)
+    )
     return {
         "server_url": server_url,
         "wake_url": wake_url or None,
         "wake_token": wake_token,
         "public_url": str(cli.get("public_url") or "").strip().rstrip("/") or None,
         "deploy_target": str(cli.get("deploy_target") or "").strip() or None,
+        "gateway_enabled": gateway_enabled,
+        "wake_on_app_open": bool(gw_sec.get("wake_on_app_open", False)),
     }
 
 
@@ -451,10 +526,10 @@ def _dig(cfg: dict[str, Any], dotted: str) -> Any:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Centralized agent-tunnel TOML config loader")
     parser.add_argument("--config", default=None, help="Path to agent-tunnel.toml")
-    parser.add_argument("--component", choices=("server", "hook", "client", "llama"), default=None)
+    parser.add_argument("--component", choices=("server", "gateway", "hook", "client", "llama"), default=None)
     parser.add_argument("--format", choices=("env", "shell", "json", "cmd"), default="json")
     parser.add_argument("--profile", default=None, help="Optional [llm.models.<profile>] override for --component llama")
-    parser.add_argument("--get", default=None, help="Dotted key lookup (e.g. hook.ssh_target)")
+    parser.add_argument("--get", default=None, help="Dotted key lookup (e.g. gateway.ssh_target)")
     args = parser.parse_args(argv)
 
     cfg = load_central_config(args.config)
@@ -472,8 +547,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.component == "server":
         data: dict[str, Any] = resolve_server_env(cfg)
-    elif args.component == "hook":
-        data = resolve_hook_env(cfg)
+    elif args.component in ("gateway", "hook"):
+        data = resolve_gateway_env(cfg)
     elif args.component == "client":
         data = resolve_client_config(cfg)
     elif args.component == "llama":

@@ -1,0 +1,19 @@
+[project]
+name = "agent-tunnel-gateway"
+version = "0.2.0"
+description = "24/7 Edge Staging Gateway for agent-tunnel (Raspberry Pi)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "aiosqlite>=0.20.0",
+    "httpx>=0.27.0",
+    "websockets>=13.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["gateway"]

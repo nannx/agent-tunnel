@@ -98,6 +98,32 @@ def _discover_central_toml() -> Path | None:
     return None
 
 
+try:
+    from config.loader import _merged_gateway_section, derive_gateway_base_url
+except ImportError:  # standalone server install without monorepo config/ package
+    def _merged_gateway_section(cfg: dict[str, Any]) -> dict[str, Any]:
+        hook = cfg.get("hook") if isinstance(cfg.get("hook"), dict) else {}
+        gw = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
+        if not gw:
+            return dict(hook)
+        merged = dict(hook)
+        merged.update(gw)
+        if "enabled" in gw and "gateway_enabled" not in gw:
+            merged["gateway_enabled"] = bool(gw["enabled"])
+        return merged
+
+    def derive_gateway_base_url(hook: dict[str, Any]) -> str:
+        gw = str(hook.get("gateway_url") or "").strip()
+        if gw:
+            return gw.rstrip("/")
+        if hook.get("gateway_enabled"):
+            pub = str(hook.get("public_url") or "").strip().rstrip("/")
+            if pub.endswith("/wake"):
+                return pub[: -len("/wake")].rstrip("/")
+            return pub
+        return ""
+
+
 def _load_central_toml_defaults() -> dict[str, Any]:
     """Load centralized `agent-tunnel.toml` defaults (lowest precedence; env & .env override)."""
     cfg_path = _discover_central_toml()
@@ -207,9 +233,21 @@ def _load_central_toml_defaults() -> dict[str, Any]:
     if "check_local_activity" in pwr:
         out["power_check_local_activity"] = bool(pwr["check_local_activity"])
 
-    if hook.get("enabled", True):
-        put("wake_service_url", hook.get("public_url"))
-        put("wake_service_token", hook.get("wake_token"))
+    gw_sec = _merged_gateway_section(raw)
+    if gw_sec.get("enabled", True):
+        gw_base = derive_gateway_base_url(gw_sec)
+        wake_url = hook.get("public_url") or (f"{gw_base}/wake" if gw_base else None)
+        put("wake_service_url", wake_url)
+        put("wake_service_token", gw_sec.get("token") or gw_sec.get("wake_token"))
+
+    if gw_sec.get("enabled", True) and gw_sec.get("gateway_enabled", False):
+        gateway_base = derive_gateway_base_url(gw_sec)
+        if gateway_base:
+            out["gateway_base_url"] = gateway_base
+            out["notification_public_base_url"] = gateway_base
+        put("gateway_token", gw_sec.get("token") or gw_sec.get("wake_token"))
+        if str(gw_sec.get("ntfy_base_url") or "").strip():
+            out["ntfy_base_url"] = str(gw_sec.get("ntfy_base_url")).strip()
 
     return out
 
@@ -300,6 +338,9 @@ class Settings(BaseSettings):
     wake_service_url: str | None = None
     wake_service_token: str | None = None
     wake_service_sync_url: str | None = None
+    gateway_base_url: str | None = None
+    gateway_token: str | None = None
+    notification_public_base_url: str | None = None
 
     @classmethod
     def settings_customise_sources(
@@ -355,6 +396,15 @@ class Settings(BaseSettings):
     def local_agent_model(self) -> str:
         """Configured llama model alias for the local-GPU worker (single source)."""
         return self.llama_model_name or "local"
+
+    @property
+    def effective_notification_base_url(self) -> str:
+        """Canonical base URL for ntfy click/action links: explicit override -> 24/7 gateway -> public server."""
+        return (
+            self.notification_public_base_url
+            or self.gateway_base_url
+            or self.public_base_url
+        ).rstrip("/")
 
     @property
     def local_agent_slot0_author(self) -> str:

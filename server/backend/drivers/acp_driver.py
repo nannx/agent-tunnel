@@ -11,6 +11,7 @@ user-defined `[agents.<id>]` entries in `agent-tunnel.toml`) with:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import logging
 import os
@@ -60,6 +61,7 @@ class AcpDriver(AgentDriver):
         env_overrides: dict[str, str] | None = None,
         strip_proxies: bool = False,
         activity_label: str = "Running agent turn",
+        idle_flush_seconds: float = 2.5,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -69,15 +71,24 @@ class AcpDriver(AgentDriver):
         self.env_overrides = dict(env_overrides or {})
         self.strip_proxies = strip_proxies
         self._default_activity_label = activity_label
+        self._idle_flush_seconds = float(idle_flush_seconds)
         self.proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._idle_flush_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
-        self._turn_lock = asyncio.Lock()
+        self._steer_lock = asyncio.Lock()
         self._next_rpc_id = 1
         self._pending_calls: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._pending_permissions: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
         self._session_approved_commands: set[str] = set()
+        self._pending_prompts: deque[str] = deque()
+        self._drain_allowed = asyncio.Event()
+        self._drain_allowed.set()
+        self._active_turn_done = asyncio.Event()
+        self._active_turn_done.set()
+        self._active_turn_gen = 0
+        self._suppressed_turn_gen: int | None = None
         self._prompt_task: asyncio.Task[None] | None = None
         self._message_buf: list[str] = []
         self.server_info: dict[str, Any] = {}
@@ -164,6 +175,30 @@ class AcpDriver(AgentDriver):
             )
         )
 
+    def _ensure_prompt_worker(self) -> None:
+        if self._prompt_task is None or self._prompt_task.done():
+            self._prompt_task = asyncio.create_task(self._prompt_worker_loop())
+
+    def _cancel_idle_flush(self) -> None:
+        task = self._idle_flush_task
+        self._idle_flush_task = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+
+    def _schedule_idle_flush(self) -> None:
+        self._cancel_idle_flush()
+        if self._idle_flush_seconds <= 0:
+            return
+
+        async def _flush_after_idle() -> None:
+            try:
+                await asyncio.sleep(self._idle_flush_seconds)
+                await self.flush_message_buffer()
+            except asyncio.CancelledError:
+                return
+
+        self._idle_flush_task = asyncio.create_task(_flush_after_idle())
+
     async def send_turn(self, text: str) -> None:
         await self.on_event(
             DriverEvent(
@@ -173,10 +208,12 @@ class AcpDriver(AgentDriver):
                 payload={"state": "RUNNING", "activity": self._activity_label()},
             )
         )
-        self._prompt_task = asyncio.create_task(self._run_prompt_turn(text))
+        self._pending_prompts.append(text)
+        self._ensure_prompt_worker()
 
     async def flush_message_buffer(self) -> None:
         """Atomically drain buffered streaming text and emit a persisted `message` event."""
+        self._cancel_idle_flush()
         if not self._message_buf:
             return
         full_text = "".join(self._message_buf)
@@ -186,40 +223,100 @@ class AcpDriver(AgentDriver):
                 DriverEvent("message", self.session_id, self.agent_id, {"text": full_text})
             )
 
-    async def _run_prompt_turn(self, text: str) -> None:
-        async with self._turn_lock:
+    async def _prompt_worker_loop(self) -> None:
+        try:
+            while True:
+                await self._drain_allowed.wait()
+                if not self._pending_prompts:
+                    return
+                batch = list(self._pending_prompts)
+                self._pending_prompts.clear()
+                if len(batch) == 1:
+                    prompt_text = batch[0]
+                else:
+                    numbered = "\n\n".join(f"{i}. {m}" for i, m in enumerate(batch, 1))
+                    prompt_text = (
+                        "[Multiple user messages arrived while you were busy — address all of them in order:]\n\n"
+                        + numbered
+                    )
+                await self._execute_single_turn(prompt_text)
+        except asyncio.CancelledError:
             await self.flush_message_buffer()
-            try:
-                res = await self._rpc_call(
-                    "session/prompt",
-                    {
-                        "sessionId": self.native_thread_id,
-                        "prompt": [{"type": "text", "text": text}],
-                    },
-                    timeout=3600.0,
-                )
-                await self.flush_message_buffer()
+            return
+
+    async def _execute_single_turn(self, text: str) -> None:
+        self._active_turn_gen += 1
+        my_gen = self._active_turn_gen
+        self._active_turn_done.clear()
+        await self.flush_message_buffer()
+        try:
+            res = await self._rpc_call(
+                "session/prompt",
+                {
+                    "sessionId": self.native_thread_id,
+                    "prompt": [{"type": "text", "text": text}],
+                },
+                timeout=3600.0,
+            )
+            await self.flush_message_buffer()
+            if my_gen != self._suppressed_turn_gen and not self._pending_prompts:
                 await self.on_event(
                     DriverEvent("turn_complete", self.session_id, self.agent_id, {"result": res})
                 )
-            except asyncio.CancelledError:
-                await self.flush_message_buffer()
-                return
-            except Exception as exc:
-                await self.flush_message_buffer()
+        except asyncio.CancelledError:
+            await self.flush_message_buffer()
+            raise
+        except Exception as exc:
+            await self.flush_message_buffer()
+            if my_gen != self._suppressed_turn_gen:
                 await self.on_event(
                     DriverEvent("error", self.session_id, self.agent_id, {"error": str(exc)})
                 )
+        finally:
+            self._active_turn_done.set()
 
     async def steer_turn(self, text: str, hard_interrupt: bool = False) -> None:
-        if hard_interrupt:
-            await self.interrupt_turn()
-            if self._prompt_task and not self._prompt_task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(self._prompt_task), timeout=2.0)
-                except Exception:
-                    pass
-        await self.send_turn(text)
+        if not hard_interrupt:
+            await self.send_turn(text)
+            return
+
+        async with self._steer_lock:
+            self._drain_allowed.clear()
+            try:
+                prior_pending = list(self._pending_prompts)
+                self._pending_prompts.clear()
+
+                if not self._active_turn_done.is_set():
+                    self._suppressed_turn_gen = self._active_turn_gen
+                    await self.interrupt_turn()
+                    try:
+                        await asyncio.wait_for(self._active_turn_done.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
+
+                if prior_pending:
+                    numbered = "\n\n".join(f"{i}. {m}" for i, m in enumerate(prior_pending, 1))
+                    combined = (
+                        "[Earlier unanswered user messages queued while you were busy:]\n\n"
+                        f"{numbered}\n\n"
+                        "[Latest user interrupt — address this and the messages above immediately:]\n"
+                        f"{text}"
+                    )
+                else:
+                    combined = text
+
+                self._pending_prompts.appendleft(combined)
+                await self.on_event(
+                    DriverEvent(
+                        kind="state_change",
+                        session_id=self.session_id,
+                        agent_id=self.agent_id,
+                        payload={"state": "RUNNING", "activity": self._activity_label()},
+                    )
+                )
+                self._ensure_prompt_worker()
+            finally:
+                self._drain_allowed.set()
 
     async def interrupt_turn(self) -> None:
         await self.flush_message_buffer()
@@ -284,6 +381,9 @@ class AcpDriver(AgentDriver):
         return {"outcome": "cancelled"}
 
     async def stop(self) -> None:
+        self._cancel_idle_flush()
+        self._pending_prompts.clear()
+        self._drain_allowed.set()
         if self._prompt_task and not self._prompt_task.done():
             self._prompt_task.cancel()
         if self.proc and self.proc.stdin:
@@ -457,6 +557,7 @@ class AcpDriver(AgentDriver):
                     await self.on_event(
                         DriverEvent("text_delta", self.session_id, self.agent_id, {"delta": delta})
                     )
+                    self._schedule_idle_flush()
             elif utype in ("tool_call", "tool_call_update"):
                 if utype == "tool_call":
                     await self.flush_message_buffer()

@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from backend.auth import RequestAuth
 from backend.blackboard_mcp import ScopedBlackboardMCP
 from backend.config import Settings
 from backend.drivers.base import DriverEvent
+from backend.idempotency import IdempotencyMiddleware
 from backend.linux_supervisor import SleepInhibitor
 from backend.local_gpu import LlamaWorkerRelay, LocalGpuScheduler
 from backend.models import (
@@ -46,9 +49,20 @@ from backend.presentation.visualize_repo import VISUALIZE_CSP, VISUALIZE_THEME_G
 from backend.provider_quota import ProviderQuotaService
 from backend.session_hub import DriverFactory, SessionHub
 from backend.store import EventStore
+from backend.worker_link import WorkerLinkClient
 from backend.worktrees import WorkspaceManager
 
 logger = logging.getLogger(__name__)
+
+
+def _configure_logging() -> None:
+    """Make app loggers visible in journald (uvicorn's default config only
+    configures its own loggers, leaving backend.* at WARNING+ / invisible)."""
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(levelname)s %(name)s: %(message)s",
+        )
 
 
 def create_app(
@@ -61,6 +75,7 @@ def create_app(
     quota_service: ProviderQuotaService | None = None,
     power_manager: PowerManager | None = None,
 ) -> FastAPI:
+    _configure_logging()
     cfg = settings or Settings()
 
     store = EventStore(cfg.db_path)
@@ -182,12 +197,21 @@ def create_app(
 
     async def _on_system_resume() -> None:
         hub.notify_scheduler()
+        if worker_link_ref[0] is not None:
+            worker_link_ref[0].notify_resume()
+
+    async def _on_before_sleep(wake_epoch: int | None) -> None:
+        if worker_link_ref[0] is not None:
+            await worker_link_ref[0].notify_sleeping(wake_epoch)
+
+    worker_link_ref: list[WorkerLinkClient | None] = [None]
 
     power = power_manager or PowerManager(
         settings=cfg,
         store=store,
         sleep_inhibitor=sleep_inhibitor,
         on_resume=_on_system_resume,
+        on_before_sleep=_on_before_sleep,
     )
 
     async def on_update_visualize(
@@ -267,9 +291,21 @@ def create_app(
             )
         hub.start_background_monitors()
         power.start()
+        if worker_link_ref[0] is not None:
+            worker_link_ref[0].start()
+        gateway_hello_task: asyncio.Task[Any] | None = None
+        try:
+            gateway_hello_task = asyncio.create_task(power.notify_gateway_hello("startup"))
+        except Exception:
+            logger.debug("Gateway hello startup task failed to schedule", exc_info=True)
         try:
             yield
         finally:
+            if worker_link_ref[0] is not None:
+                await worker_link_ref[0].shutdown()
+            if gateway_hello_task is not None and not gateway_hello_task.done():
+                gateway_hello_task.cancel()
+                await asyncio.gather(gateway_hello_task, return_exceptions=True)
             for t in list(bg_title_tasks):
                 t.cancel()
             if bg_title_tasks:
@@ -305,26 +341,21 @@ def create_app(
     app.state.worker_relay = worker_relay
     app.state.gpu_scheduler = gpu_scheduler
     app.state.quota_service = quotas
+    auth = RequestAuth(cfg)
+    app.state.auth = auth
     app.state.power_manager = power
+    worker_link = WorkerLinkClient(app=app, settings=cfg, store=store)
+    worker_link_ref[0] = worker_link
+    app.state.worker_link = worker_link
+
+    app.add_middleware(IdempotencyMiddleware, store=store, auth=auth)
 
     # -----------------------------------------------------------------------
-    # Pure Tailscale Identity Authentication (Zero WebAuthn Ceremony Friction)
+    # Pure Tailscale Identity & Gateway Shared-Token Authentication
     # -----------------------------------------------------------------------
 
-    def verify_tailscale_user(
-        request: Request,
-        tailscale_user_login: str | None = Header(default=None, alias="Tailscale-User-Login"),
-    ) -> str:
-        if cfg.dev_local_bypass or not cfg.require_tailscale_header:
-            return tailscale_user_login or "local-dev"
-        if not tailscale_user_login:
-            raise HTTPException(
-                status_code=401,
-                detail="Missing Tailscale-User-Login header (access strictly via tailscale serve)",
-            )
-        if cfg.allowed_tailscale_logins and tailscale_user_login not in cfg.allowed_tailscale_logins:
-            raise HTTPException(status_code=403, detail="Tailscale user not in allowlist")
-        return tailscale_user_login
+    def verify_tailscale_user(request: Request) -> str:
+        return auth.verify_http(request.headers)
 
     # Mount Scoped FastMCP (authenticated by ephemeral per-session Bearer token)
     app.include_router(blackboard_mcp.router)
@@ -714,11 +745,10 @@ def create_app(
         since: int = Query(default=0, ge=0),
         session_id: str | None = Query(default=None),
     ) -> None:
-        if cfg.require_tailscale_header and not cfg.dev_local_bypass:
-            login = ws.headers.get("tailscale-user-login")
-            if not login or (cfg.allowed_tailscale_logins and login not in cfg.allowed_tailscale_logins):
-                await ws.close(code=4401)
-                return
+        ok, _code, _detail, _principal = auth.check_headers(ws.headers)
+        if not ok:
+            await ws.close(code=4401)
+            return
 
         await ws.accept()
         send_lock = asyncio.Lock()
@@ -782,11 +812,28 @@ def create_app(
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="client-assets")
 
+        @app.get("/runtime-config.json")
+        async def serve_runtime_config(_user: str = Depends(verify_tailscale_user)) -> Response:
+            cfg_file = client_dist / "runtime-config.json"
+            data: dict[str, Any] = {}
+            if cfg_file.is_file():
+                try:
+                    parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        data = parsed
+                except Exception:
+                    data = {}
+            if cfg.gateway_base_url or data.get("gateway_enabled"):
+                data["wake_token"] = None
+            return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
         @app.get("/{full_path:path}")
         async def serve_client(full_path: str) -> Any:
             if full_path.startswith(("api/", "mcp/", "preview/", "internal/")):
                 raise HTTPException(status_code=404, detail="Not found")
             candidate = (client_dist / full_path).resolve()
+            if candidate.name == "runtime-config.json":
+                raise HTTPException(status_code=401, detail="Authentication required")
             if full_path and candidate.is_file() and str(candidate).startswith(str(client_dist.resolve())):
                 return FileResponse(candidate)
             index = client_dist / "index.html"

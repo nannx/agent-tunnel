@@ -4,6 +4,7 @@ import type {
   ApprovalGateRecord,
   ChatEntry,
   GateDecision,
+  GatewayStatus,
   LandMode,
   LocalGpuSnapshot,
   ProviderDescriptor,
@@ -15,6 +16,7 @@ import type {
 import { DEFAULT_PROVIDERS, defaultAgentOption, providerPillClass } from '../utils/providerMeta';
 import { ChatPane } from './ChatPane';
 import { VisualizePane } from './VisualizePane';
+import { WorkerStatusControls } from './WorkerStatusControls';
 
 interface Props {
   session: SessionRecord;
@@ -41,6 +43,8 @@ interface Props {
   onDeleteSession: () => Promise<void>;
   onRefreshVisualize: () => Promise<void>;
   onInspectRaw: (fromSeq: number, toSeq: number) => void;
+  gateway?: GatewayStatus | null;
+  onWakeDesktop?: () => Promise<void>;
 }
 
 function agentPillClass(state: string, provider: string, providers?: ProviderDescriptor[]): string {
@@ -75,6 +79,8 @@ export function SessionWorkspace({
   onDeleteSession,
   onRefreshVisualize,
   onInspectRaw,
+  gateway,
+  onWakeDesktop,
 }: Props) {
   const [mobileTab, setMobileTab] = useState<'chat' | 'visualize'>('chat');
   const [showActions, setShowActions] = useState(false);
@@ -186,11 +192,13 @@ export function SessionWorkspace({
             </span>
           )}
 
-          {sleepInhibited && (
-            <span className="hidden xl:inline-flex px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px] font-mono">
-              awake
-            </span>
-          )}
+          <WorkerStatusControls
+            variant="compact"
+            connected={connected}
+            gateway={gateway}
+            sleepInhibited={sleepInhibited}
+            onWakeDesktop={onWakeDesktop}
+          />
 
           <button
             type="button"

@@ -1,7 +1,7 @@
 # Centralized configuration connecting the 3 self-contained agent-tunnel components:
-#   1. server/ — Headless multi-agent orchestrator daemon (desktop / GPU workstation)
-#   2. hook/   — Always-on Wake-on-LAN webhook (Raspberry Pi / LAN sentinel)
-#   3. client/ — Mobile/web PWA (served by server OR deployed standalone on any host)
+#   1. server/  — Headless multi-agent orchestrator daemon (desktop / GPU workstation)
+#   2. gateway/ — Always-on 24/7 Edge Staging & Routing Tier (Raspberry Pi / LAN host)
+#   3. client/  — Mobile/web PWA (served by gateway/ or server/, or standalone)
 #
 # Copy to `agent-tunnel.toml` (gitignored) and fill in your host details.
 # Every component also supports standalone environment variable overrides when deployed independently.
@@ -88,27 +88,34 @@ vram_tmpfs_size = "56G"
 vram_ram_headroom_gib = 8.0
 check_local_activity = true
 
-[hook]
+[gateway]
 enabled = true
-# Optional SSH target for `./hook/deploy.sh` (e.g. "user@192.168.1.10" or "user@raspberrypi")
+# Optional SSH target for `./gateway/deploy.sh` (e.g. "pi@192.168.1.10" or "pi@raspberrypi")
 ssh_target = "pi@raspberrypi"
-public_url = "https://raspberrypi.your-tailnet.ts.net/wake"
+# Public Tailscale URL of the 24/7 Edge Staging Gateway (hosts PWA, API, WS, /wake)
+public_url = "https://raspberrypi.your-tailnet.ts.net:8443"
+# Upstream desktop server URL (defaults to server.public_url; optional when using outbound WorkerTunnel)
+upstream_url = ""
 bind_host = "127.0.0.1"
 bind_port = 8787
-tailscale_path = "/wake"
+tailscale_port = 8443
+# Lazy-wake default: browsing history/Visualize never wakes the desktop. Set true to pre-warm on app open.
+wake_on_app_open = false
 broadcast_addrs = ["192.168.1.255", "255.255.255.255"]
 # Origins permitted by CORS (defaults to [server.public_url] plus client.public_url if set)
 allowed_origins = []
-# Optional shared secret checked via X-Wake-Token header in addition to Tailscale auth
-wake_token = ""
+# Shared secret authenticating Desktop <-> Gateway WorkerTunnel and /wake requests
+token = ""
+# Optional 24/7 ntfy endpoint hosted on the gateway (overrides server.ntfy_base_url)
+ntfy_base_url = ""
 
 [client]
-# Leave `server_url` empty when the built client is served by `server/` (same-origin).
-# Set to `server.public_url` when deploying `client/` standalone on a different host/origin!
+# Leave `server_url` empty when served same-origin by `gateway/` (recommended) or `server/`.
+# Set to `gateway.public_url` or `server.public_url` when deploying `client/` on a separate host!
 server_url = ""
-# Public URL where standalone `client/` is hosted (added to server & hook CORS allowlists if set)
+# Public URL where standalone `client/` is hosted (added to server & gateway CORS allowlists if set)
 public_url = ""
-# Defaults to `hook.public_url` when omitted
+# Defaults to `<gateway.public_url>/wake` when omitted
 wake_url = ""
 # Optional remote static deploy target for `./client/deploy.sh` (e.g. "user@webhost:/var/www/agent-tunnel")
 deploy_target = ""

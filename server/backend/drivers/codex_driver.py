@@ -6,14 +6,12 @@ import asyncio
 import json
 import logging
 import os
-from pathlib import Path
 from typing import Any
 
 from backend.drivers.base import (
     SUBPROCESS_STREAM_LIMIT,
     AgentDriver,
     DriverEvent,
-    EventCallback,
     evaluate_worktree_policy,
     read_jsonl_line,
 )

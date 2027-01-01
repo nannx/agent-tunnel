@@ -55,6 +55,28 @@ describe('chatOrder', () => {
     expect(afterUser.map((e) => e.seq_id)).toEqual([10, 11, 12]);
   });
 
+  it('deduplicates gateway staged entries by command_id and reconciles against persisted prompts', () => {
+    const staged = mk({
+      seq_id: -42,
+      entry_type: 'user_prompt',
+      target: '@session',
+      text: 'wake up',
+      optimistic: true,
+      command_id: 'gw_abc123',
+      delivery_state: 'queued',
+      created_at: 2000,
+    });
+    const stagedDup = { ...staged, delivery_state: 'sending' as const, created_at: 2001 };
+    const merged = mergeChatEntries([], [staged, stagedDup]);
+    expect(merged.filter((e) => e.command_id === 'gw_abc123')).toHaveLength(1);
+    expect(merged[0].delivery_state).toBe('sending');
+    const reconciled = mergeChatEntries(merged, [
+      mk({ seq_id: 30, entry_type: 'user_prompt', target: '@session', text: 'wake up' }),
+    ]);
+    expect(reconciled.some((e) => e.optimistic)).toBe(false);
+    expect(reconciled.map((e) => e.seq_id)).toEqual([30]);
+  });
+
   it('partitions persisted history ahead of optimistic in-flight user prompts', () => {
     const items: ChatEntry[] = [
       mk({ seq_id: -500, entry_type: 'user_prompt', text: 'new msg', optimistic: true, created_at: 2000 }),
