@@ -424,9 +424,9 @@ def test_acp_read_policy_extra_viz_root_and_recent_chat_over_600_events(tmp_path
             for idx in range(620):
                 await store.append_event(
                     "sess_many",
-                    "a2ui_update",
+                    "raw_event",
                     agent_id="agy",
-                    a2ui_messages=[{"updateDataModel": {"surfaceId": "s", "path": "/x", "value": idx}}],
+                    raw_payload={"kind": "tool_use", "idx": idx},
                 )
             await store.append_event(
                 "sess_many",

@@ -14,10 +14,7 @@ from backend.config import Settings
 from backend.models import (
     ApprovalGateRecord,
     Slot0DecisionSchema,
-    Slot0DiffDigestSchema,
     Slot0GateRiskSchema,
-    Slot0LongDocSchema,
-    Slot0RollupSchema,
     Slot0SessionTitleSchema,
     Slot0VisualizeSchema,
 )
@@ -135,25 +132,6 @@ class LlamaSlot0Client:
         )
         return await self.complete_structured(Slot0DecisionSchema, prompt, max_tokens=1024)
 
-    async def distill_long_doc(self, agent_id: str, markdown_text: str) -> Slot0LongDocSchema | None:
-        prompt = (
-            f"Summarize this long Markdown output from @{agent_id} for a 380px Android screen.\n"
-            "Return 2-4 concise TL;DR bullets and any open questions needing user input:\n\n"
-            f"{markdown_text[:8000]}"
-        )
-        return await self.complete_structured(Slot0LongDocSchema, prompt, max_tokens=3072)
-
-    async def annotate_diffs(
-        self, session_title: str, diff_summaries: list[dict[str, Any]]
-    ) -> Slot0DiffDigestSchema | None:
-        prompt = (
-            f"Session: {session_title}\n"
-            "Rank these changed files by logical importance (1 = most important, boilerplate last) "
-            "and write a 1-line plain-English intent per file:\n\n"
-            f"{json.dumps(diff_summaries, indent=2)[:8000]}"
-        )
-        return await self.complete_structured(Slot0DiffDigestSchema, prompt, max_tokens=3072)
-
     async def summarize_session_title(self, prompt_text: str) -> str | None:
         prompt = (
             "Summarize the user's request into a crisp, specific 3-to-6-word session title "
@@ -165,16 +143,6 @@ class LlamaSlot0Client:
             return None
         cleaned = " ".join(res.title.strip().strip("\"'`").rstrip(".").split())
         return cleaned[:72] if cleaned else None
-
-    async def synthesize_session_rollup(
-        self, session_title: str, agents_summary: list[dict[str, Any]], board_notes: list[str]
-    ) -> Slot0RollupSchema | None:
-        prompt = (
-            f"Synthesize a unified cross-agent executive status card for session '{session_title}'.\n"
-            f"Agents:\n{json.dumps(agents_summary, indent=2)}\n"
-            f"Recent Blackboard Notes:\n" + "\n".join(f"- {n}" for n in board_notes[-10:])
-        )
-        return await self.complete_structured(Slot0RollupSchema, prompt, max_tokens=2048)
 
     async def synthesize_visualize_html(
         self,

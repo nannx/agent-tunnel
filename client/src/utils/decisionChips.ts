@@ -1,11 +1,29 @@
-import type { SurfaceState } from '../a2ui/messageProcessor';
-import type { ChatEntry } from '../types';
+import type { ChatEntry, DecisionChipsState, EventRecord } from '../types';
 
-export interface ActiveDecisionChips {
-  agentId: string;
-  questionSummary?: string;
-  chips: Array<{ id: string; label: string; recommended?: boolean }>;
-  toSeq: number;
+export type ActiveDecisionChips = DecisionChipsState;
+
+/**
+ * Parse a `decision_chips` event into strongly typed `DecisionChipsState`.
+ */
+export function eventToDecisionChips(ev: EventRecord): DecisionChipsState | null {
+  if (ev.kind !== 'decision_chips' || !ev.raw_payload) return null;
+  const p = ev.raw_payload;
+  const chips = Array.isArray(p.chips)
+    ? (p.chips as Array<{ id?: unknown; label?: unknown; recommended?: unknown }>)
+        .filter((c) => c && typeof c.label === 'string' && c.label.trim().length > 0)
+        .map((c, idx) => ({
+          id: typeof c.id === 'string' && c.id ? c.id : `opt_${idx + 1}`,
+          label: String(c.label),
+          recommended: Boolean(c.recommended),
+        }))
+    : [];
+  if (chips.length === 0) return null;
+  return {
+    agentId: String(p.agent_id || ev.agent_id || 'session'),
+    questionSummary: typeof p.question_summary === 'string' ? p.question_summary : undefined,
+    chips,
+    toSeq: typeof p.to_seq === 'number' ? p.to_seq : ev.seq_id,
+  };
 }
 
 /**
@@ -14,10 +32,10 @@ export interface ActiveDecisionChips {
  * sticking above the composer across later turns).
  */
 export function selectActiveDecisionChips(
-  surface: SurfaceState | undefined,
+  latestChips: DecisionChipsState | undefined,
   entries: ChatEntry[]
 ): ActiveDecisionChips | null {
-  if (!surface?.dataModel?.cards) return null;
+  if (!latestChips || latestChips.chips.length === 0) return null;
 
   // Hide immediately if user just sent an optimistic prompt awaiting server ack
   if (entries.some((e) => e.optimistic && e.entry_type === 'user_prompt')) {
@@ -40,32 +58,10 @@ export function selectActiveDecisionChips(
     return null;
   }
 
-  const cards = surface.dataModel.cards as Record<string, Record<string, unknown>>;
-  let best: ActiveDecisionChips | null = null;
+  // Must be strictly newer than the last user prompt
+  if (lastUserSeq > 0 && latestChips.toSeq <= lastUserSeq) return null;
+  // Must belong to the latest agent message (raw_event is appended right after chat_entry)
+  if (lastAgentSeq > 0 && latestChips.toSeq < lastAgentSeq) return null;
 
-  for (const card of Object.values(cards)) {
-    const sem = card.semantic as
-      | { chips?: Array<{ id: string; label: string; recommended?: boolean }>; questionSummary?: string }
-      | undefined;
-    if (!sem?.chips || sem.chips.length === 0) continue;
-
-    const rawRange = card.rawRange as { from_seq?: number; to_seq?: number } | undefined;
-    const toSeq = typeof rawRange?.to_seq === 'number' ? rawRange.to_seq : 0;
-
-    // Must be strictly newer than the last user prompt
-    if (lastUserSeq > 0 && toSeq <= lastUserSeq) continue;
-    // Must belong to the latest agent message (raw_event is appended right after chat_entry)
-    if (lastAgentSeq > 0 && toSeq < lastAgentSeq) continue;
-
-    if (!best || toSeq >= best.toSeq) {
-      best = {
-        agentId: String(card.agentId || 'session'),
-        questionSummary: sem.questionSummary,
-        chips: sem.chips,
-        toSeq,
-      };
-    }
-  }
-
-  return best;
+  return latestChips;
 }

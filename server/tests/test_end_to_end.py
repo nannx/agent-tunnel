@@ -20,7 +20,6 @@ from backend.drivers.codex_driver import CodexAppServerDriver
 from backend.linux_supervisor import make_subprocess_preexec
 from backend.main import create_app
 from backend.models import AgentRecord, SessionRecord
-from backend.presentation.a2ui_compiler import parse_wide_markdown_table, split_h2_sections
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -203,19 +202,6 @@ def test_driver_registry_builtins_and_custom_toml_acp_agent(tmp_path: Path):
         assert any("ACP echo: hello custom acp" in json.dumps(e) for e in detail["chat_entries"])
 
 
-def test_deterministic_table_and_h2_parsers():
-    md = "| Service | Latency | Errors | Throughput |\n| --- | --- | --- | --- |\n| Auth | 12ms | 0% | 1200/s |\n"
-    parsed = parse_wide_markdown_table(md)
-    assert parsed is not None
-    headers, rows = parsed
-    assert len(headers) == 4
-    assert rows[0]["Service"] == "Auth"
-
-    doc = "Intro text\n\n## Section One\nBody A\n\n## Section Two\nBody B"
-    sections = split_h2_sections(doc)
-    assert [s["title"] for s in sections] == ["Overview", "Section One", "Section Two"]
-
-
 def test_full_end_to_end_multi_session_lifecycle(tmp_path: Path):
     repo_dir = tmp_path / "checkout-service"
     _init_temp_git_repo(repo_dir)
@@ -379,7 +365,14 @@ def test_full_end_to_end_multi_session_lifecycle(tmp_path: Path):
         with client.websocket_connect("/api/v1/stream?since=0", headers=ts_headers) as ws:
             first_ev = ws.receive_json()
             assert first_ev["seq_id"] >= 1
-            assert first_ev["a2ui_messages"]
+            assert first_ev["kind"] in (
+                "session_state",
+                "chat_entry",
+                "board_event",
+                "visualize_updated",
+                "gate_state",
+                "decision_chips",
+            )
 
         raw_res = client.get(f"/api/v1/sessions/{sess1_id}/raw?from_seq=1", headers=ts_headers)
         assert raw_res.status_code == 200
@@ -462,15 +455,15 @@ def test_acp_permission_gate_and_llama_offline_graceful_fallback(tmp_path: Path)
         assert res.status_code == 200
         assert res.json()["gate"]["status"] == "DENIED"
 
-        # Verify Pass 1 deterministic A2UI messages arrived even though llama-server returned 503
+        # Verify deterministic chat_entry messages arrived even though llama-server returned 503
         for _ in range(30):
             detail = client.get(f"/api/v1/sessions/{sid}").json()
             if any(a["state"] == "IDLE" for a in detail["agents"]):
                 break
             time.sleep(0.1)
         assert any(
-            "ACP gate decision: deny" in json.dumps(ev.get("a2ui_messages") or [])
-            for ev in detail["events"]
+            "ACP gate decision: deny" in json.dumps(ev.get("raw_payload") or {})
+            for ev in detail["chat_entries"]
         )
 
 

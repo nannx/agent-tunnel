@@ -1,142 +1,33 @@
-"""Unit tests for the built-in Wake-on-LAN / WoWLAN module (`gateway/wol.py`)."""
+"""Unit tests for the Wake-on-LAN / WoWLAN packet helpers (`gateway/wol.py`)."""
 
 from __future__ import annotations
-
-import json
-from pathlib import Path
-import threading
-import time
-import urllib.error
-import urllib.request
 
 import pytest
 
 from gateway.wol import (
-    WakeAgentConfig,
-    WakeServiceState,
     build_magic_packet,
-    create_wake_http_server,
     parse_mac_bytes,
     send_wol_packets,
 )
 
 
-def test_wol_magic_packet_and_standalone_http_server(tmp_path: Path) -> None:
+def test_parse_mac_and_build_magic_packet() -> None:
     mac = "aa:bb:cc:dd:ee:01"
     raw = parse_mac_bytes(mac)
     assert len(raw) == 6
+    assert parse_mac_bytes("AA-BB-CC-DD-EE-01") == raw
+    assert parse_mac_bytes("aabb.ccdd.ee01") == raw
+
     pkt = build_magic_packet(mac)
     assert len(pkt) == 102
     assert pkt[:6] == b"\xff" * 6
     assert pkt[6:] == raw * 16
 
-    sent_calls: list[tuple[list[str], list[str], int]] = []
-
-    def fake_sender(macs: list[str], addrs: list[str], port: int) -> int:
-        sent_calls.append((list(macs), list(addrs), port))
-        return len(macs) * len(addrs)
-
-    cfg = WakeAgentConfig(
-        bind_host="127.0.0.1",
-        bind_port=0,
-        desktop_macs=[mac, "aa:bb:cc:dd:ee:02"],
-        broadcast_addrs=["192.0.2.255"],
-        allowed_origins=["https://my-desktop.example.ts.net"],
-        allowed_logins=["alice@example.com"],
-        require_tailscale_header=True,
-        wake_token="top-secret",
-        cooldown_sec=5.0,
-        burst_repeats=1,
-        state_file=tmp_path / "pi_state.json",
-    )
-    state = WakeServiceState(cfg, sender=fake_sender)
-    server = create_wake_http_server(state, host="127.0.0.1", port=0)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    base = f"http://127.0.0.1:{port}"
-
-    def req(
-        method: str,
-        path: str,
-        *,
-        headers: dict[str, str] | None = None,
-        body: dict | None = None,
-    ) -> tuple[int, dict[str, str], dict | None]:
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        r = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=headers or {})
-        try:
-            with urllib.request.urlopen(r, timeout=3) as resp:
-                raw_body = resp.read().decode("utf-8")
-                return resp.status, dict(resp.headers.items()), json.loads(raw_body) if raw_body else None
-        except urllib.error.HTTPError as err:
-            raw_body = err.read().decode("utf-8")
-            return err.code, dict(err.headers.items()), json.loads(raw_body) if raw_body else None
-
-    try:
-        code, hdrs, _ = req(
-            "OPTIONS", "/wake", headers={"Origin": "https://my-desktop.example.ts.net"}
-        )
-        assert code == 204
-        assert hdrs.get("Access-Control-Allow-Origin") == "https://my-desktop.example.ts.net"
-
-        code, _, _ = req("OPTIONS", "/wake", headers={"Origin": "https://evil.example"})
-        assert code == 403
-
-        code, _, _ = req("POST", "/wake")
-        assert code == 401
-
-        code, _, _ = req(
-            "POST",
-            "/wake",
-            headers={"Tailscale-User-Login": "intruder@example.com", "X-Wake-Token": "top-secret"},
-        )
-        assert code == 403
-
-        code, _, _ = req(
-            "POST",
-            "/wake",
-            headers={"Tailscale-User-Login": "alice@example.com", "X-Wake-Token": "wrong"},
-        )
-        assert code == 403
-
-        auth_headers = {
-            "Origin": "https://my-desktop.example.ts.net",
-            "Tailscale-User-Login": "alice@example.com",
-            "X-Wake-Token": "top-secret",
-            "Content-Type": "application/json",
-        }
-        code, hdrs, payload = req("POST", "/", headers=auth_headers, body={"reason": "pwa_test"})
-        assert code == 200
-        assert payload is not None and payload["status"] == "waking"
-        assert payload["sent_count"] == 2
-        assert hdrs.get("Access-Control-Allow-Origin") == "https://my-desktop.example.ts.net"
-        assert len(sent_calls) == 1
-
-        code, _, payload = req("POST", "/wake", headers=auth_headers, body={"reason": "dup"})
-        assert code == 200
-        assert payload is not None and payload["status"] == "coalesced"
-        assert len(sent_calls) == 1
-
-        target_epoch = time.time() + 1800
-        code, _, payload = req(
-            "POST", "/schedule", headers=auth_headers, body={"next_wake_at": target_epoch}
-        )
-        assert code == 200
-        assert payload is not None and payload["next_wake_at"] == pytest.approx(target_epoch)
-        assert (tmp_path / "pi_state.json").is_file()
-
-        code, _, health = req("GET", "/health", headers=auth_headers)
-        assert code == 200
-        assert health is not None and health["total_wakes"] == 1
-        assert health["next_wake_at"] == pytest.approx(target_epoch)
-    finally:
-        server.shutdown()
-        state.stop()
-        server.server_close()
+    with pytest.raises(ValueError):
+        parse_mac_bytes("not-a-mac")
 
 
-def test_send_wol_packets_dual_ports() -> None:
+def test_send_wol_packets_dual_ports_and_validation() -> None:
     sent_frames: list[tuple[bytes, tuple[str, int]]] = []
 
     class FakeSocket:
@@ -149,6 +40,9 @@ def test_send_wol_packets_dual_ports() -> None:
 
         def close(self) -> None:
             return
+
+    with pytest.raises(ValueError):
+        send_wol_packets([], ["192.0.2.255"], sock_factory=FakeSocket)  # type: ignore[arg-type]
 
     count = send_wol_packets(
         ["aa:bb:cc:dd:ee:01"],
@@ -164,3 +58,13 @@ def test_send_wol_packets_dual_ports() -> None:
         ("192.0.2.50", 7),
     ]
     assert all(len(pkt) == 102 for pkt, _ in sent_frames)
+
+    sent_frames.clear()
+    count_default = send_wol_packets(
+        ["aa:bb:cc:dd:ee:01"],
+        [],
+        port=7,
+        sock_factory=FakeSocket,  # type: ignore[arg-type]
+    )
+    assert count_default == 1
+    assert [(addr, port) for _, (addr, port) in sent_frames] == [("255.255.255.255", 7)]

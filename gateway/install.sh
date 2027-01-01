@@ -42,71 +42,33 @@ for (( i=0; i<${#ARGS[@]}; i++ )); do
   fi
 done
 
-# Pre-populate defaults from centralized agent-tunnel.toml (Python 3.11+ stdlib tomllib)
+# Pre-populate defaults via unified centralized config/loader.py
+LOADER=""
+for candidate in "${SCRIPT_DIR}/config/loader.py" "${SCRIPT_DIR}/../config/loader.py"; do
+  if [[ -f "$candidate" ]]; then
+    LOADER="$candidate"
+    break
+  fi
+done
 if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
-  eval "$(python3 - "$CONFIG_FILE" <<'PY'
-import shlex, sys, tomllib
-from urllib.parse import urlparse
-with open(sys.argv[1], "rb") as f:
-    cfg = tomllib.load(f)
-net = cfg.get("network") or {}
-srv = cfg.get("server") or {}
-gw = dict(cfg.get("hook") or {})
-if isinstance(cfg.get("gateway"), dict):
-    gw.update(cfg["gateway"])
-cli = cfg.get("client") or {}
-
-def csv(v):
-    if isinstance(v, list):
-        return ",".join(str(x).strip() for x in v if str(x).strip())
-    return str(v or "").strip()
-
-def bstr(v):
-    return "true" if v in (True, 1, "1", "true", "True", "yes", "on") else "false"
-
-origins = []
-for item in (gw.get("allowed_origins") or []):
-    s = str(item).strip().rstrip("/")
-    if s and s not in origins:
-        origins.append(s)
-for extra in (srv.get("public_url"), cli.get("public_url")):
-    s = str(extra or "").strip().rstrip("/")
-    if s and s not in origins:
-        origins.append(s)
-
-gw_url = str(gw.get("gateway_url") or gw.get("public_url") or "").strip().rstrip("/")
-if gw_url.endswith("/wake"):
-    gw_url = gw_url[:-len("/wake")].rstrip("/")
-
-ts_port = gw.get("tailscale_port")
-if not ts_port and gw_url:
-    try:
-        ts_port = urlparse(gw_url).port
-    except ValueError:
-        ts_port = None
-ts_port = str(ts_port or 443)
-
-token = str(gw.get("token") or gw.get("wake_token") or "").strip()
-
-vals = {
-    "MACS": csv(srv.get("macs")),
-    "BROADCAST": csv(gw.get("broadcast_addrs")) or "255.255.255.255",
-    "DESKTOP_IP": str(srv.get("lan_ip") or "").strip(),
-    "ALLOWED_ORIGINS": ",".join(origins),
-    "ALLOWED_LOGINS": str(net.get("tailnet_login") or "").strip(),
-    "GATEWAY_TOKEN": token,
-    "BIND_HOST": str(gw.get("bind_host") or "127.0.0.1").strip(),
-    "PORT": str(gw.get("bind_port") or 8787),
-    "TS_PORT": ts_port,
-    "GATEWAY_WAKE_ON_APP_OPEN": bstr(gw.get("wake_on_app_open", False)),
-    "GATEWAY_UPSTREAM_URL": str(gw.get("upstream_url") or srv.get("public_url") or "").strip().rstrip("/"),
-    "GATEWAY_PUBLIC_URL": gw_url,
-    "GATEWAY_NTFY_BASE_URL": str(gw.get("ntfy_base_url") or "").strip(),
-}
-for k, v in vals.items():
-    print(f"{k}={shlex.quote(v)}")
-PY
-)"
+  if [[ -z "$LOADER" ]]; then
+    echo "ERROR: config/loader.py not found alongside install.sh; deploy via gateway/deploy.sh or pass CLI flags." >&2
+    exit 2
+  fi
+  eval "$(python3 "$LOADER" --config "$CONFIG_FILE" --component gateway --format shell)"
+  MACS="${WAKE_DESKTOP_MACS:-$MACS}"
+  BROADCAST="${WAKE_BROADCAST_ADDRS:-$BROADCAST}"
+  DESKTOP_IP="${WAKE_DESKTOP_IP:-$DESKTOP_IP}"
+  ALLOWED_ORIGINS="${WAKE_ALLOWED_ORIGINS:-$ALLOWED_ORIGINS}"
+  ALLOWED_LOGINS="${WAKE_ALLOWED_LOGINS:-$ALLOWED_LOGINS}"
+  GATEWAY_TOKEN="${GATEWAY_TOKEN:-${WAKE_TOKEN:-}}"
+  BIND_HOST="${WAKE_BIND_HOST:-$BIND_HOST}"
+  PORT="${WAKE_BIND_PORT:-$PORT}"
+  TS_PORT="${WAKE_TAILSCALE_PORT:-$TS_PORT}"
+  GATEWAY_WAKE_ON_APP_OPEN="${GATEWAY_WAKE_ON_APP_OPEN:-false}"
+  GATEWAY_UPSTREAM_URL="${GATEWAY_UPSTREAM_URL:-}"
+  GATEWAY_PUBLIC_URL="${GATEWAY_PUBLIC_URL:-}"
+  GATEWAY_NTFY_BASE_URL="${GATEWAY_NTFY_BASE_URL:-}"
 fi
 
 # Second pass: CLI flags override config values

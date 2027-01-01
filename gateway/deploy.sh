@@ -62,8 +62,9 @@ if [[ "$BUILD_CLIENT" -eq 1 && -d "$REPO_ROOT/client" ]]; then
 fi
 
 log "Deploying self-contained gateway/ to ${SSH_TARGET}:${REMOTE_DIR} ..."
-ssh -o BatchMode=yes "$SSH_TARGET" "mkdir -p ${REMOTE_DIR}/gateway ${REMOTE_DIR}/client-dist"
+ssh -o BatchMode=yes "$SSH_TARGET" "mkdir -p ${REMOTE_DIR}/gateway ${REMOTE_DIR}/config ${REMOTE_DIR}/client-dist"
 scp -o BatchMode=yes "$GATEWAY_DIR/install.sh" "${SSH_TARGET}:${REMOTE_DIR}/"
+[[ -f "$LOADER" ]] && scp -o BatchMode=yes "$LOADER" "${SSH_TARGET}:${REMOTE_DIR}/config/loader.py" || true
 if command -v rsync >/dev/null 2>&1; then
   rsync -a --delete --delete-excluded --exclude __pycache__ --exclude tests "$GATEWAY_DIR/" "${SSH_TARGET}:${REMOTE_DIR}/gateway/"
 else

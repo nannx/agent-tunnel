@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { SurfaceState } from '../a2ui/messageProcessor';
 import type {
   AgentRecord,
   ApprovalGateRecord,
   ChatEntry,
+  DecisionChipsState,
   DiffFileEntry,
   GateDecision,
   ScheduledEventRecord,
@@ -19,7 +19,7 @@ interface Props {
   entries: ChatEntry[];
   pendingGates: ApprovalGateRecord[];
   pendingSchedules: ScheduledEventRecord[];
-  surface?: SurfaceState;
+  decisionChips?: DecisionChipsState;
   streamingByAgent: Record<string, { text: string; provider?: string }>;
   liveStatusByAgent: Record<string, { state: string; activity: string }>;
   onSend: (target: string, text: string, hardInterrupt: boolean) => Promise<void>;
@@ -201,7 +201,7 @@ export function ChatPane({
   entries,
   pendingGates,
   pendingSchedules,
-  surface,
+  decisionChips,
   streamingByAgent,
   liveStatusByAgent,
   onSend,
@@ -261,8 +261,8 @@ export function ChatPane({
 
   // Extract active Slot 0 quick-reply Decision Chips (only for the latest agent turn)
   const latestChips = useMemo(
-    () => selectActiveDecisionChips(surface, entries),
-    [surface, entries]
+    () => selectActiveDecisionChips(decisionChips, entries),
+    [decisionChips, entries]
   );
 
   // Merge live ephemeral status with persisted agent records

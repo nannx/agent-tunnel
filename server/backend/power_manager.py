@@ -160,7 +160,7 @@ class PowerManager:
         store: EventStore,
         sleep_inhibitor: SleepInhibitor,
         on_resume: Callable[[], Awaitable[None]] | None = None,
-        on_before_sleep: Callable[[int | None], Awaitable[None]] | None = None,
+        on_before_sleep: Callable[[int | None], Awaitable[bool | None]] | None = None,
         http_client: httpx.AsyncClient | None = None,
         now_fn: Callable[[], float] | None = None,
         mono_fn: Callable[[], float] | None = None,
@@ -344,15 +344,28 @@ class PowerManager:
             wake_epoch = max(int(now) + 15, int(next_due - self.settings.power_rtc_lead_sec))
 
         rtc_ok = write_rtc_wakealarm(wake_epoch, path=self.settings.power_rtc_wakealarm_path)
-        pi_synced = await self._sync_schedule_to_pi(wake_epoch)
+
+        # Send a single non-redundant pre-sleep signal to the Edge Gateway / Pi:
+        # 1. Prefer live outbound WSS tunnel (`worker_sleeping` carries `next_wake_at`),
+        # 2. Else HTTP POST `/internal/worker/sleeping` when Gateway is configured,
+        # 3. Else legacy standalone Pi `/wake/schedule` webhook.
+        tunnel_notified = False
         if self.on_before_sleep is not None:
             try:
-                await self.on_before_sleep(wake_epoch)
+                tunnel_notified = bool(await self.on_before_sleep(wake_epoch))
             except Exception:
                 logger.debug("PowerManager on_before_sleep callback failed", exc_info=True)
-        gateway_notified = await self._post_gateway_internal(
-            "sleeping", {"next_wake_at": wake_epoch}
-        )
+
+        gateway_notified = tunnel_notified
+        pi_synced = tunnel_notified
+        if not tunnel_notified:
+            if self.settings.gateway_base_url and self.settings.gateway_base_url.strip():
+                gateway_notified = await self._post_gateway_internal(
+                    "sleeping", {"next_wake_at": wake_epoch}
+                )
+                pi_synced = gateway_notified
+            else:
+                pi_synced = await self._sync_schedule_to_pi(wake_epoch)
         vram = await self._get_cached_vram_status(force=True)
         logger.info(
             "Pre-sleep prepared: next_due=%s wake_epoch=%s rtc_ok=%s pi_synced=%s gateway_notified=%s tmpfs_mounted=%s",

@@ -55,7 +55,7 @@ export function RawInspectorDrawer({ sessionId, range, onClose }: Props) {
                 className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono text-slate-200 whitespace-pre-wrap break-words overflow-x-auto"
               >
                 {`#${ev.seq_id} [${ev.kind}] ${ev.agent_id || ''}\n` +
-                  JSON.stringify(ev.raw_payload || ev.a2ui_messages, null, 2)}
+                  JSON.stringify(ev.raw_payload, null, 2)}
               </pre>
             ))}
         </div>

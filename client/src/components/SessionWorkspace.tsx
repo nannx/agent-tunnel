@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { SurfaceState } from '../a2ui/messageProcessor';
 import type {
   ApprovalGateRecord,
   ChatEntry,
+  DecisionChipsState,
   GateDecision,
   GatewayStatus,
   LandMode,
@@ -28,7 +28,7 @@ interface Props {
   pendingGates: ApprovalGateRecord[];
   pendingSchedules: ScheduledEventRecord[];
   visualizations: VisualizationMeta[];
-  surface?: SurfaceState;
+  decisionChips?: DecisionChipsState;
   streamingByAgent: Record<string, { text: string; provider?: string }>;
   liveStatusByAgent: Record<string, { state: string; activity: string }>;
   onBack: () => void;
@@ -64,7 +64,7 @@ export function SessionWorkspace({
   pendingGates,
   pendingSchedules,
   visualizations,
-  surface,
+  decisionChips,
   streamingByAgent,
   liveStatusByAgent,
   onBack,
@@ -417,7 +417,7 @@ export function SessionWorkspace({
             entries={entries}
             pendingGates={pendingGates}
             pendingSchedules={pendingSchedules}
-            surface={surface}
+            decisionChips={decisionChips}
             streamingByAgent={streamingByAgent}
             liveStatusByAgent={liveStatusByAgent}
             onSend={onSend}

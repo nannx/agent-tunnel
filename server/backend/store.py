@@ -74,12 +74,12 @@ CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     agent_id TEXT,
     kind TEXT NOT NULL,
-    a2ui_json TEXT,
     raw_json TEXT,
     created_at REAL NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq_id);
+CREATE INDEX IF NOT EXISTS idx_events_kind_seq ON events(kind, seq_id);
 
 CREATE TABLE IF NOT EXISTS approval_gates (
     id TEXT PRIMARY KEY,
@@ -164,15 +164,89 @@ CREATE INDEX IF NOT EXISTS idx_idempotency_created_at ON idempotency_keys(create
 """
 
 
+MAX_RAW_EVENT_JSON_BYTES = 16_384
+DEFAULT_MAX_RAW_EVENTS = 5_000
+
+
+def _truncate_value(val: Any, max_str_chars: int) -> tuple[Any, bool]:
+    if isinstance(val, str):
+        if len(val) > max_str_chars:
+            return val[:max_str_chars] + f"... [truncated {len(val) - max_str_chars} chars]", True
+        return val, False
+    if isinstance(val, dict):
+        changed = False
+        out: dict[str, Any] = {}
+        for k, v in val.items():
+            nv, c = _truncate_value(v, max_str_chars)
+            out[k] = nv
+            changed = changed or c
+        return out, changed
+    if isinstance(val, list):
+        changed = False
+        out_list: list[Any] = []
+        limit = 50
+        for item in val[:limit]:
+            nv, c = _truncate_value(item, max_str_chars)
+            out_list.append(nv)
+            changed = changed or c
+        if len(val) > limit:
+            out_list.append(f"... [{len(val) - limit} more items truncated]")
+            changed = True
+        return out_list, changed
+    return val, False
+
+
+def _cap_raw_event_payload(
+    payload: dict[str, Any] | None, *, max_bytes: int = MAX_RAW_EVENT_JSON_BYTES
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Serialize a `raw_event` payload while bounding oversized tool stdout / rawOutput."""
+    if payload is None:
+        return None, None
+    encoded = json.dumps(payload)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return payload, encoded
+
+    # Progressively tighten string caps while keeping structural keys intact
+    for str_cap in (4096, 1024, 256):
+        trimmed, _ = _truncate_value(payload, str_cap)
+        if isinstance(trimmed, dict):
+            trimmed["_truncated"] = True
+            trimmed["_original_bytes"] = len(encoded.encode("utf-8"))
+        candidate = json.dumps(trimmed)
+        if len(candidate.encode("utf-8")) <= max_bytes:
+            return trimmed, candidate
+
+    # Final hard summary fallback for pathologically huge nested payloads
+    summary: dict[str, Any] = {
+        "kind": payload.get("kind"),
+        "_truncated": True,
+        "_original_bytes": len(encoded.encode("utf-8")),
+        "preview": encoded[: max(256, max_bytes // 4)],
+    }
+    for k in ("tool", "name", "status", "error", "call_id"):
+        if k in payload:
+            summary[k] = str(payload[k])[:256]
+    return summary, json.dumps(summary)
+
+
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 class EventStore:
-    """Single SQLite WAL database shared by FastAPI, FastMCP, drivers, and A2UI compiler."""
+    """Single SQLite WAL database shared by FastAPI, FastMCP, drivers, and hydrator."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        max_raw_events: int = DEFAULT_MAX_RAW_EVENTS,
+        max_raw_event_bytes: int = MAX_RAW_EVENT_JSON_BYTES,
+    ) -> None:
         self.db_path = db_path
+        self._max_raw_events = max(0, int(max_raw_events))
+        self._max_raw_event_bytes = max(512, int(max_raw_event_bytes))
+        self._raw_events_since_prune: int = 0
         self._conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
         self._event_cond = asyncio.Condition()
@@ -211,6 +285,8 @@ class EventStore:
             await self._conn.execute(
                 "ALTER TABLE sessions ADD COLUMN yolo_mode INTEGER NOT NULL DEFAULT 0"
             )
+        # Drop retired legacy webpush_subscriptions table if present from older installs
+        await self._conn.execute("DROP TABLE IF EXISTS webpush_subscriptions")
         await self._conn.commit()
         async with self._conn.execute("SELECT COALESCE(MAX(seq_id), 0) AS m FROM events") as cur:
             row = await cur.fetchone()
@@ -454,24 +530,33 @@ class EventStore:
         kind: str,
         *,
         agent_id: str | None = None,
-        a2ui_messages: list[dict[str, Any]] | None = None,
         raw_payload: dict[str, Any] | None = None,
     ) -> EventRecord:
         now = time.time()
-        a2ui_json = json.dumps(a2ui_messages) if a2ui_messages is not None else None
-        raw_json = json.dumps(raw_payload) if raw_payload is not None else None
+        stored_payload = raw_payload
+        if kind == "raw_event":
+            stored_payload, raw_json = _cap_raw_event_payload(
+                raw_payload, max_bytes=self._max_raw_event_bytes
+            )
+        else:
+            raw_json = json.dumps(raw_payload) if raw_payload is not None else None
         async with self._write_lock:
             cur = await self.conn.execute(
                 """
-                INSERT INTO events (session_id, agent_id, kind, a2ui_json, raw_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO events (session_id, agent_id, kind, raw_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (session_id, agent_id, kind, a2ui_json, raw_json, now),
+                (session_id, agent_id, kind, raw_json, now),
             )
             seq_id = int(cur.lastrowid)
             await self.conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id)
             )
+            if kind == "raw_event" and self._max_raw_events > 0:
+                self._raw_events_since_prune += 1
+                if self._raw_events_since_prune >= 250:
+                    self._raw_events_since_prune = 0
+                    await self._prune_raw_events_locked(self._max_raw_events)
             await self.conn.commit()
             self._latest_seq = max(self._latest_seq, seq_id)
 
@@ -483,10 +568,45 @@ class EventStore:
             session_id=session_id,
             agent_id=agent_id,
             kind=kind,  # type: ignore[arg-type]
-            a2ui_messages=a2ui_messages,
-            raw_payload=raw_payload,
+            raw_payload=stored_payload,
             created_at=now,
         )
+
+    async def _prune_raw_events_locked(self, max_raw_events: int) -> int:
+        cur = await self.conn.execute(
+            """
+            DELETE FROM events
+            WHERE kind = 'raw_event'
+              AND seq_id NOT IN (
+                  SELECT seq_id FROM events
+                  WHERE kind = 'raw_event'
+                  ORDER BY seq_id DESC
+                  LIMIT ?
+              )
+            """,
+            (max_raw_events,),
+        )
+        return int(cur.rowcount or 0)
+
+    async def prune_events(
+        self,
+        *,
+        max_raw_events: int | None = None,
+        drop_legacy_a2ui: bool = False,
+        vacuum: bool = False,
+    ) -> dict[str, int]:
+        """Prune old `raw_event` rows (and optionally retired `a2ui_update` rows) without touching chat history."""
+        keep = self._max_raw_events if max_raw_events is None else max(0, int(max_raw_events))
+        async with self._write_lock:
+            raw_deleted = await self._prune_raw_events_locked(keep)
+            a2ui_deleted = 0
+            if drop_legacy_a2ui:
+                cur = await self.conn.execute("DELETE FROM events WHERE kind = 'a2ui_update'")
+                a2ui_deleted = int(cur.rowcount or 0)
+            await self.conn.commit()
+            if vacuum:
+                await self.conn.execute("VACUUM")
+        return {"raw_deleted": raw_deleted, "a2ui_deleted": a2ui_deleted}
 
     async def get_events_since(
         self,
@@ -503,7 +623,7 @@ class EventStore:
             params.append(session_id)
         if only_mobile_visible:
             clauses.append(
-                "(a2ui_json IS NOT NULL OR kind IN ('gate_state', 'session_state', 'board_event', 'chat_entry', 'visualize_updated'))"
+                "kind IN ('gate_state', 'session_state', 'board_event', 'chat_entry', 'visualize_updated', 'decision_chips')"
             )
         params.append(limit)
         sql = f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY seq_id ASC LIMIT ?"
@@ -538,19 +658,6 @@ class EventStore:
             rows = await cur.fetchall()
             return [self._row_to_event(r) for r in rows]
 
-    async def get_recent_chat_entries(
-        self, session_id: str, limit: int = 500
-    ) -> list[EventRecord]:
-        """Return the latest chat_entry & board_event rows in chronological order (never truncates recent turns)."""
-        sql = (
-            "SELECT * FROM events WHERE session_id = ? "
-            "AND kind IN ('chat_entry', 'board_event') "
-            "ORDER BY seq_id DESC LIMIT ?"
-        )
-        async with self.conn.execute(sql, (session_id, limit)) as cur:
-            rows = await cur.fetchall()
-            return [self._row_to_event(r) for r in reversed(rows)]
-
     async def wait_for_events(self, last_seq: int, timeout: float = 25.0) -> None:
         if self._latest_seq > last_seq:
             return
@@ -561,6 +668,62 @@ class EventStore:
                 await asyncio.wait_for(self._event_cond.wait(), timeout=timeout)
             except asyncio.TimeoutError:
                 return
+
+    async def pump_mobile_stream(
+        self,
+        send_fn: Any,
+        *,
+        since_seq: int = 0,
+        session_id: str | None = None,
+        heartbeat_timeout: float = 20.0,
+        batch_limit: int = 200,
+    ) -> None:
+        """Shared persisted-catchup + live-ephemeral + heartbeat event pump.
+
+        Used by both direct WebSocket clients (`/api/v1/stream`) and the outbound
+        `WorkerLinkClient` tunnel to guarantee identical cursor/heartbeat semantics.
+        """
+        live_q = self.subscribe_live()
+        live_task: asyncio.Task[None] | None = None
+
+        async def _live_forward() -> None:
+            try:
+                while True:
+                    frame = await live_q.get()
+                    if session_id and frame.get("session_id") != session_id:
+                        continue
+                    await send_fn(frame)
+            except (asyncio.CancelledError, Exception):
+                return
+
+        cursor = since_seq
+        try:
+            if cursor > self.latest_seq:
+                cursor = 0
+                await send_fn({"kind": "cursor_reset", "latest_seq": self.latest_seq})
+            while True:
+                batch = await self.get_events_since(
+                    cursor, session_id=session_id, only_mobile_visible=True, limit=batch_limit
+                )
+                for ev in batch:
+                    await send_fn(ev.model_dump())
+                    cursor = ev.seq_id
+                # Start live ephemeral delta/status stream only after initial persisted catch-up flushes
+                if live_task is None and len(batch) < batch_limit:
+                    while not live_q.empty():
+                        try:
+                            live_q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    live_task = asyncio.create_task(_live_forward())
+                await self.wait_for_events(cursor, timeout=heartbeat_timeout)
+                if self.latest_seq == cursor:
+                    await send_fn({"kind": "heartbeat", "latest_seq": cursor})
+        finally:
+            if live_task is not None:
+                live_task.cancel()
+                await asyncio.gather(live_task, return_exceptions=True)
+            self.unsubscribe_live(live_q)
 
     # -----------------------------------------------------------------------
     # Approval Gates
@@ -1026,7 +1189,6 @@ class EventStore:
             session_id=row["session_id"],
             agent_id=row["agent_id"],
             kind=row["kind"],
-            a2ui_messages=json.loads(row["a2ui_json"]) if row["a2ui_json"] else None,
             raw_payload=json.loads(row["raw_json"]) if row["raw_json"] else None,
             created_at=row["created_at"],
         )

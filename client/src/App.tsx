@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { apiUrl } from './config';
 import { RawInspectorDrawer } from './components/RawInspectorDrawer';
 import { SessionsHome } from './components/SessionsHome';
 import { SessionWorkspace } from './components/SessionWorkspace';
 import { WakingBanner } from './components/WorkerStatusControls';
 import { useEventStream } from './sync/useEventStream';
 import type { GateDecision, LandMode, ProviderType, WorkflowPreset } from './types';
+import { executeApiAction, makeIdempotencyKey, type ApiActionOptions } from './utils/apiAction';
 
 function readRouteSessionId(): string | null {
   const path = window.location.pathname;
@@ -20,7 +20,7 @@ function readRouteSessionId(): string | null {
 export function App() {
   const {
     fleet,
-    surfaces,
+    decisionChipsBySession,
     connected,
     wakeState,
     wakeElapsedSec,
@@ -50,15 +50,16 @@ export function App() {
     window.setTimeout(() => setErrorBanner((cur) => (cur === msg ? null : cur)), 6000);
   }, []);
 
-  const readErr = async (res: Response, fallback: string): Promise<string> => {
-    try {
-      const data = await res.json();
-      if (typeof data?.detail === 'string') return data.detail;
-    } catch {
-      // ignore
-    }
-    return `${fallback} (HTTP ${res.status})`;
-  };
+  const apiAction = useCallback(
+    async <T = unknown,>(path: string, opts: ApiActionOptions) => {
+      const result = await executeApiAction<T>(wakeAwareFetch, path, opts);
+      if (!result.ok) {
+        reportError(result.error);
+      }
+      return result;
+    },
+    [wakeAwareFetch, reportError]
+  );
 
   const navigateToSession = useCallback((sid: string | null) => {
     setRouteSessionId(sid);
@@ -87,25 +88,13 @@ export function App() {
     : null;
 
   const handleResolveGate = async (gateId: string, decision: GateDecision) => {
-    try {
-      const res = await wakeAwareFetch(
-        `/api/v1/gates/${gateId}/resolve`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ decision }),
-        },
-        'resolve_gate'
-      );
-      if (!res.ok) reportError(await readErr(res, 'Failed to resolve approval gate'));
-      await refreshFleet();
-    } catch (err) {
-      reportError(
-        err instanceof Error && err.message.includes('wake')
-          ? err.message
-          : 'Network error resolving gate — check Tailscale connection'
-      );
-    }
+    await apiAction(`/api/v1/gates/${gateId}/resolve`, {
+      body: { decision },
+      reason: 'resolve_gate',
+      errorFallback: 'Failed to resolve approval gate',
+      networkErrorMessage: 'Network error resolving gate — check Tailscale connection',
+    });
+    await refreshFleet();
   };
 
   const handleCreateSession = async (payload: {
@@ -116,35 +105,20 @@ export function App() {
     yolo_mode: boolean;
     prompt: string;
   }) => {
-    try {
-      const res = await wakeAwareFetch(
-        '/api/v1/sessions',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        },
-        'create_session'
-      );
-      if (!res.ok) {
-        reportError(await readErr(res, 'Failed to launch session'));
-        return;
-      }
-      const data = await res.json();
-      await refreshFleet();
-      navigateToSession(data.session.id);
-    } catch (err) {
-      reportError(
-        err instanceof Error && err.message.includes('wake')
-          ? err.message
-          : 'Network error launching session — check Tailscale connection'
-      );
-    }
+    const res = await apiAction<{ session: { id: string } }>('/api/v1/sessions', {
+      body: payload,
+      reason: 'create_session',
+      errorFallback: 'Failed to launch session',
+      networkErrorMessage: 'Network error launching session — check Tailscale connection',
+    });
+    if (!res.ok || !res.data?.session?.id) return;
+    await refreshFleet();
+    navigateToSession(res.data.session.id);
   };
 
   const handleSteer = async (target: string, text: string, hardInterrupt: boolean) => {
     if (!routeSessionId) return;
-    const clientCmdId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const clientCmdId = makeIdempotencyKey('cli');
     const tempId = appendOptimisticUserPrompt(
       routeSessionId,
       target,
@@ -152,75 +126,45 @@ export function App() {
       hardInterrupt,
       clientCmdId
     );
-    try {
-      const res = await wakeAwareFetch(
-        `/api/v1/sessions/${routeSessionId}/steer`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Idempotency-Key': clientCmdId,
-          },
-          body: JSON.stringify({ target, text, hard_interrupt: hardInterrupt }),
-        },
-        'steer_message'
-      );
-      if (!res.ok) {
-        removeOptimisticEntry(routeSessionId, tempId);
-        reportError(await readErr(res, 'Failed to send message'));
-        return;
+    const res = await apiAction<{ queued?: boolean; command_id?: string }>(
+      `/api/v1/sessions/${routeSessionId}/steer`,
+      {
+        body: { target, text, hard_interrupt: hardInterrupt },
+        reason: 'steer_message',
+        idempotencyKey: clientCmdId,
+        errorFallback: 'Failed to send message',
+        networkErrorMessage: 'Network error sending message — check Tailscale connection',
       }
-      const data = await res.json().catch(() => null);
-      if (data?.queued && data?.command_id) {
-        markOptimisticQueued(routeSessionId, tempId, data.command_id);
-      }
-      await refreshFleet();
-    } catch (err) {
+    );
+    if (!res.ok) {
       removeOptimisticEntry(routeSessionId, tempId);
-      reportError(
-        err instanceof Error && err.message.includes('wake')
-          ? err.message
-          : 'Network error sending message — check Tailscale connection'
-      );
+      return;
     }
+    if (res.data?.queued && res.data?.command_id) {
+      markOptimisticQueued(routeSessionId, tempId, res.data.command_id);
+    }
+    await refreshFleet();
   };
 
   const handleSleepNow = async () => {
-    try {
-      const res = await fetch(apiUrl('/api/v1/power/sleep'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ force: false }),
-      });
-      if (!res.ok) {
-        reportError(await readErr(res, 'Cannot sleep desktop right now'));
-        return;
-      }
-      await refreshFleet();
-    } catch {
-      reportError('Network error requesting desktop sleep');
-    }
+    const res = await apiAction('/api/v1/power/sleep', {
+      body: { force: false },
+      skipWake: true,
+      reason: 'power_sleep',
+      errorFallback: 'Cannot sleep desktop right now',
+      networkErrorMessage: 'Network error requesting desktop sleep',
+    });
+    if (res.ok) await refreshFleet();
   };
 
   const handleKeepAwake = async (durationSec: number | null) => {
-    try {
-      const res = await wakeAwareFetch(
-        '/api/v1/power/keep-awake',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ duration_sec: durationSec }),
-        },
-        'keep_awake'
-      );
-      if (!res.ok) {
-        reportError(await readErr(res, 'Failed to update Keep Awake'));
-        return;
-      }
-      await refreshFleet();
-    } catch {
-      reportError('Network error updating Keep Awake');
-    }
+    const res = await apiAction('/api/v1/power/keep-awake', {
+      body: { duration_sec: durationSec },
+      reason: 'keep_awake',
+      errorFallback: 'Failed to update Keep Awake',
+      networkErrorMessage: 'Network error updating Keep Awake',
+    });
+    if (res.ok) await refreshFleet();
   };
 
   const handleWakeDesktop = async () => {
@@ -232,106 +176,87 @@ export function App() {
 
   const handleAddAgent = async (provider: ProviderType, id: string, role: string) => {
     if (!routeSessionId) return;
-    try {
-      const res = await fetch(apiUrl(`/api/v1/sessions/${routeSessionId}/agents`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ spec: { id, provider, role } }),
-      });
-      if (!res.ok) reportError(await readErr(res, `Failed to add @${id}`));
-      await refreshFleet();
-    } catch {
-      reportError(`Network error adding @${id}`);
-    }
+    await apiAction(`/api/v1/sessions/${routeSessionId}/agents`, {
+      body: { spec: { id, provider, role } },
+      reason: 'add_agent',
+      errorFallback: `Failed to add @${id}`,
+      networkErrorMessage: `Network error adding @${id}`,
+    });
+    await refreshFleet();
   };
 
   const handleLandSession = async (mode: LandMode) => {
     if (!routeSessionId) return;
-    try {
-      const res = await fetch(apiUrl(`/api/v1/sessions/${routeSessionId}/land`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode }),
-      });
-      if (!res.ok) reportError(await readErr(res, 'Failed to land session'));
-      await refreshFleet();
-    } catch {
-      reportError('Network error landing session');
-    }
+    await apiAction(`/api/v1/sessions/${routeSessionId}/land`, {
+      body: { mode },
+      reason: 'land_session',
+      errorFallback: 'Failed to land session',
+      networkErrorMessage: 'Network error landing session',
+    });
+    await refreshFleet();
   };
 
   const handleArchiveSession = async (sid: string) => {
-    try {
-      const res = await fetch(apiUrl(`/api/v1/sessions/${sid}/archive`), { method: 'POST' });
-      if (!res.ok) reportError(await readErr(res, 'Failed to archive session'));
-      await refreshFleet();
-      if (routeSessionId === sid) navigateToSession(null);
-    } catch {
-      reportError('Network error archiving session');
-    }
+    await apiAction(`/api/v1/sessions/${sid}/archive`, {
+      reason: 'archive_session',
+      errorFallback: 'Failed to archive session',
+      networkErrorMessage: 'Network error archiving session',
+    });
+    await refreshFleet();
+    if (routeSessionId === sid) navigateToSession(null);
   };
 
   const handleDeleteSession = async (sid: string) => {
-    try {
-      const res = await fetch(apiUrl(`/api/v1/sessions/${sid}`), { method: 'DELETE' });
-      if (!res.ok) reportError(await readErr(res, 'Failed to delete session'));
-      await refreshFleet();
-      if (routeSessionId === sid) navigateToSession(null);
-    } catch {
-      reportError('Network error deleting session');
-    }
+    await apiAction(`/api/v1/sessions/${sid}`, {
+      method: 'DELETE',
+      reason: 'delete_session',
+      errorFallback: 'Failed to delete session',
+      networkErrorMessage: 'Network error deleting session',
+    });
+    await refreshFleet();
+    if (routeSessionId === sid) navigateToSession(null);
   };
 
   const handleRefreshVisualize = async () => {
     if (!routeSessionId) return;
-    try {
-      const res = await fetch(apiUrl(`/api/v1/sessions/${routeSessionId}/visualize/refresh`), { method: 'POST' });
-      if (!res.ok) reportError(await readErr(res, 'Failed to refresh Visualize'));
-      await refreshVisualizations(routeSessionId);
-    } catch {
-      reportError('Network error refreshing Visualize');
-    }
+    await apiAction(`/api/v1/sessions/${routeSessionId}/visualize/refresh`, {
+      reason: 'refresh_visualize',
+      errorFallback: 'Failed to refresh Visualize',
+      networkErrorMessage: 'Network error refreshing Visualize',
+    });
+    await refreshVisualizations(routeSessionId);
   };
 
   const handleToggleYoloMode = async (enabled: boolean) => {
     if (!routeSessionId) return;
-    try {
-      const res = await fetch(apiUrl(`/api/v1/sessions/${routeSessionId}/yolo`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ yolo_mode: enabled }),
-      });
-      if (!res.ok) reportError(await readErr(res, 'Failed to update YOLO mode'));
-      await refreshFleet();
-    } catch {
-      reportError('Network error updating YOLO mode');
-    }
+    await apiAction(`/api/v1/sessions/${routeSessionId}/yolo`, {
+      body: { yolo_mode: enabled },
+      reason: 'toggle_yolo',
+      errorFallback: 'Failed to update YOLO mode',
+      networkErrorMessage: 'Network error updating YOLO mode',
+    });
+    await refreshFleet();
   };
 
   const handleCancelSchedule = async (scheduleId: string) => {
     if (!routeSessionId) return;
-    try {
-      const res = await fetch(apiUrl(`/api/v1/sessions/${routeSessionId}/schedules/${scheduleId}`), {
-        method: 'DELETE',
-      });
-      if (!res.ok) reportError(await readErr(res, 'Failed to cancel scheduled wakeup'));
-      await refreshFleet();
-    } catch {
-      reportError('Network error cancelling scheduled wakeup');
-    }
+    await apiAction(`/api/v1/sessions/${routeSessionId}/schedules/${scheduleId}`, {
+      method: 'DELETE',
+      reason: 'cancel_schedule',
+      errorFallback: 'Failed to cancel scheduled wakeup',
+      networkErrorMessage: 'Network error cancelling scheduled wakeup',
+    });
+    await refreshFleet();
   };
 
   const handleRunScheduleNow = async (scheduleId: string) => {
     if (!routeSessionId) return;
-    try {
-      const res = await fetch(apiUrl(`/api/v1/sessions/${routeSessionId}/schedules/${scheduleId}/run-now`), {
-        method: 'POST',
-      });
-      if (!res.ok) reportError(await readErr(res, 'Failed to trigger scheduled wakeup'));
-      await refreshFleet();
-    } catch {
-      reportError('Network error triggering scheduled wakeup');
-    }
+    await apiAction(`/api/v1/sessions/${routeSessionId}/schedules/${scheduleId}/run-now`, {
+      reason: 'run_schedule_now',
+      errorFallback: 'Failed to trigger scheduled wakeup',
+      networkErrorMessage: 'Network error triggering scheduled wakeup',
+    });
+    await refreshFleet();
   };
 
   if (routeSessionId) {
@@ -373,7 +298,7 @@ export function App() {
           pendingGates={sessionGates}
           pendingSchedules={sessionSchedules}
           visualizations={visualizationsBySession[activeSession.id] || []}
-          surface={surfaces[`surface_${activeSession.id}`]}
+          decisionChips={decisionChipsBySession[activeSession.id]}
           streamingByAgent={streamingBySession[activeSession.id] || {}}
           liveStatusByAgent={liveStatusBySession[activeSession.id] || {}}
           onBack={() => navigateToSession(null)}

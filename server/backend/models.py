@@ -241,14 +241,14 @@ class EventRecord(BaseModel):
     agent_id: str | None = None
     kind: Literal[
         "raw_event",
-        "a2ui_update",
+        "decision_chips",
         "gate_state",
         "board_event",
         "session_state",
         "chat_entry",
         "visualize_updated",
+        "a2ui_update",  # legacy read compatibility for pre-existing DB rows
     ]
-    a2ui_messages: list[dict[str, Any]] | None = None
     raw_payload: dict[str, Any] | None = None
     created_at: float
 
@@ -355,42 +355,12 @@ class ProviderQuotasSnapshot(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Strict Google A2UI (v0.9 / v1.0) Protocol Helpers
-# ---------------------------------------------------------------------------
-
-
-class A2uiComponent(BaseModel):
-    """Flat adjacency-list A2UI component node."""
-
-    id: str
-    component: dict[str, Any]
-
-
-class A2uiEnvelope(BaseModel):
-    """Single A2UI message frame compatible with @a2ui/web_core MessageProcessor."""
-
-    createSurface: dict[str, Any] | None = None
-    updateComponents: dict[str, Any] | None = None
-    updateDataModel: dict[str, Any] | None = None
-    deleteSurface: dict[str, Any] | None = None
-
-    def to_wire(self) -> dict[str, Any]:
-        return self.model_dump(exclude_none=True)
-
-
-# ---------------------------------------------------------------------------
 # llama-server Slot 0 Strict GBNF Schemas (tools=[] security firewall)
 # ---------------------------------------------------------------------------
 
 
 class Slot0SessionTitleSchema(BaseModel):
     title: str = Field(..., min_length=2, max_length=72)
-
-
-class Slot0RollupSchema(BaseModel):
-    headline: str = Field(..., max_length=120)
-    bullets: list[str] = Field(..., min_length=1, max_length=4)
-    blockers: list[str] = Field(default_factory=list, max_length=3)
 
 
 class Slot0GateRiskSchema(BaseModel):
@@ -407,26 +377,6 @@ class Slot0DecisionOption(BaseModel):
 class Slot0DecisionSchema(BaseModel):
     question_summary: str = Field(..., max_length=180)
     options: list[Slot0DecisionOption] = Field(..., min_length=1, max_length=4)
-
-
-class Slot0FileIntent(BaseModel):
-    path: str
-    importance_rank: int = Field(..., ge=1, le=50)
-    intent: str = Field(..., max_length=140)
-
-
-class Slot0DiffDigestSchema(BaseModel):
-    summary: str = Field(..., max_length=180)
-    files: list[Slot0FileIntent] = Field(default_factory=list, max_length=20)
-
-
-class Slot0LongDocSchema(BaseModel):
-    tldr_bullets: list[str] = Field(..., min_length=1, max_length=4)
-    open_questions: list[str] = Field(default_factory=list, max_length=3)
-    optional_svg_widget: str | None = Field(
-        default=None,
-        description="Optional self-contained responsive <svg> markup when a visual diagram genuinely clarifies the content",
-    )
 
 
 class Slot0VisualizeSchema(BaseModel):

@@ -21,7 +21,7 @@ from backend.config import Settings
 from backend.drivers.acp_driver import AcpDriver
 from backend.main import create_app
 from backend.models import AgentRecord, ApprovalGateRecord, SessionRecord
-from backend.presentation.a2ui_compiler import looks_like_question
+from backend.presentation.hydrator import looks_like_question
 from backend.session_hub import _SESSION_MCP_HINT
 
 LONG_NON_QUESTION_REPLY = (
@@ -171,7 +171,6 @@ def _build_recording_app(
         dev_local_bypass=True,
         llama_server_url="http://127.0.0.1:8090/v1",
         llama_slot0_enabled=True,
-        llama_slot0_legacy_a2ui_hydrators=legacy_hydrators,
         ntfy_enabled=False,
     )
     app = create_app(
@@ -290,19 +289,12 @@ def test_decision_chips_trigger_on_long_reply_with_trailing_question(tmp_path: P
         assert "Slot0LongDocSchema" not in schemas
         assert "Slot0RollupSchema" not in schemas
 
-        # Hydrated chips persisted in A2UI events using non-clobbering per-field pointers
+        # Hydrated chips persisted as first-class `decision_chips` events (no A2UI overhead)
         evs = client.get(f"/api/v1/sessions/{sid}").json()["events"]
-        chip_updates = [
-            m["updateDataModel"]
-            for ev in evs
-            if ev["kind"] == "a2ui_update"
-            for m in (ev.get("a2ui_messages") or [])
-            if "updateDataModel" in m
-            and str(m["updateDataModel"].get("path", "")).endswith("/semantic/chips")
-            and isinstance(m["updateDataModel"].get("value"), list)
-        ]
-        assert len(chip_updates) == 1
-        assert len(chip_updates[0]["value"]) == 2
+        chip_events = [ev for ev in evs if ev["kind"] == "decision_chips"]
+        assert len(chip_events) == 1
+        assert len(chip_events[0]["raw_payload"]["chips"]) == 2
+        assert not any(ev["kind"] == "a2ui_update" for ev in evs)
 
 
 def test_gate_risk_note_supports_up_to_400_chars_without_truncation(tmp_path: Path):
@@ -347,53 +339,6 @@ def test_gate_risk_note_supports_up_to_400_chars_without_truncation(tmp_path: Pa
         r = client.post(f"/api/v1/gates/{gate['id']}/resolve", json={"decision": "decline"})
         assert r.status_code == 200
         _wait_for(lambda: client.get(f"/api/v1/sessions/{sid}").json()["agents"][0]["state"] == "IDLE")
-
-
-def test_legacy_a2ui_hydrators_opt_in_flag_preserves_backwards_compat(tmp_path: Path):
-    """Explicitly enabling llama_slot0_legacy_a2ui_hydrators=True preserves LongDoc + Chips without clobbering."""
-    app, recorded = _build_recording_app(tmp_path, legacy_hydrators=True)
-
-    with TestClient(app) as client:
-        resp = client.post(
-            "/api/v1/sessions",
-            json={
-                "title": "Legacy Opt-In",
-                "mode": "scratch",
-                "preset": "manual",
-                "prompt": "EMIT_LONG_WITH_Q run legacy check",
-            },
-        )
-        assert resp.status_code == 200
-        sid = resp.json()["session"]["id"]
-        _wait_for(
-            lambda: {r["response_format"]["json_schema"]["name"] for r in recorded}
-            >= {"Slot0LongDocSchema", "Slot0DecisionSchema", "Slot0RollupSchema"}
-        )
-        # Verify per-field pointers so neither hydrator clobbers the other's /semantic fields
-        _wait_for(
-            lambda: any(
-                str(m.get("updateDataModel", {}).get("path", "")).endswith("/semantic/chips")
-                for ev in client.get(f"/api/v1/sessions/{sid}").json()["events"]
-                for m in (ev.get("a2ui_messages") or [])
-                if isinstance(m, dict)
-            )
-            and any(
-                str(m.get("updateDataModel", {}).get("path", "")).endswith("/semantic/tldr")
-                for ev in client.get(f"/api/v1/sessions/{sid}").json()["events"]
-                for m in (ev.get("a2ui_messages") or [])
-                if isinstance(m, dict)
-            )
-        )
-        events = client.get(f"/api/v1/sessions/{sid}").json()["events"]
-        paths = [
-            str(m["updateDataModel"].get("path", ""))
-            for ev in events
-            for m in (ev.get("a2ui_messages") or [])
-            if isinstance(m, dict) and "updateDataModel" in m
-        ]
-        assert any(p.endswith("/semantic/tldr") for p in paths)
-        assert any(p.endswith("/semantic/chips") for p in paths)
-        assert not any(p.endswith("/semantic") for p in paths)
 
 
 def test_looks_like_question_word_boundaries_and_unterminated_fence():
@@ -481,7 +426,6 @@ def test_live_slot0_real_gpu_e2e_zero_ghost_quality_and_latency(tmp_path: Path):
         llama_slot_isolation=True,
         llama_slot0_enabled=True,
         llama_slot0_reasoning_effort="low",
-        llama_slot0_legacy_a2ui_hydrators=False,
         ntfy_enabled=False,
     )
     app = create_app(settings, llama_http_client=httpx.AsyncClient(transport=transport, timeout=30.0))
@@ -541,27 +485,10 @@ def test_live_slot0_real_gpu_e2e_zero_ghost_quality_and_latency(tmp_path: Path):
             timeout=20.0,
         )
         evs = client.get(f"/api/v1/sessions/{sid}").json()["events"]
-        chip_lists = [
-            m["updateDataModel"]["value"]
-            for ev in evs
-            if ev["kind"] == "a2ui_update"
-            for m in (ev.get("a2ui_messages") or [])
-            if "updateDataModel" in m
-            and str(m["updateDataModel"].get("path", "")).endswith("/semantic/chips")
-            and isinstance(m["updateDataModel"].get("value"), list)
-        ]
-        summaries = [
-            m["updateDataModel"]["value"]
-            for ev in evs
-            if ev["kind"] == "a2ui_update"
-            for m in (ev.get("a2ui_messages") or [])
-            if "updateDataModel" in m
-            and str(m["updateDataModel"].get("path", "")).endswith("/semantic/questionSummary")
-            and m["updateDataModel"].get("value")
-        ]
-        assert len(chip_lists) == 1
-        assert 1 <= len(chip_lists[0]) <= 4
-        assert len(summaries) == 1
+        chip_events = [ev for ev in evs if ev["kind"] == "decision_chips"]
+        assert len(chip_events) == 1
+        assert 1 <= len(chip_events[0]["raw_payload"]["chips"]) <= 4
+        assert chip_events[0]["raw_payload"].get("question_summary")
 
         # 3. Trigger non-YOLO gate with dangerous command -> HIGH risk & unclipped sentence!
         app.state.visualize.mark_agent_authored(sid)
@@ -622,7 +549,6 @@ async def test_live_slot1_opencode_qwen4_delegation_and_slot0_concurrency(tmp_pa
         llama_slot_isolation=True,
         llama_slot0_enabled=True,
         llama_slot0_reasoning_effort="low",
-        llama_slot0_legacy_a2ui_hydrators=False,
         llama_worker_slot_id=1,
         ntfy_enabled=False,
     )

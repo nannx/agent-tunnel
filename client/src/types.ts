@@ -149,30 +149,17 @@ export interface ChatEntry {
   command_id?: string;
 }
 
-export interface A2uiComponentNode {
+export interface DecisionChipOption {
   id: string;
-  component: Record<string, Record<string, unknown>>;
+  label: string;
+  recommended?: boolean;
 }
 
-export interface A2uiMessage {
-  createSurface?: {
-    surfaceId: string;
-    catalogId: string;
-    rootId: string;
-  };
-  updateComponents?: {
-    surfaceId: string;
-    appendTo?: string;
-    components: A2uiComponentNode[];
-  };
-  updateDataModel?: {
-    surfaceId: string;
-    path?: string;
-    value: unknown;
-  };
-  deleteSurface?: {
-    surfaceId: string;
-  };
+export interface DecisionChipsState {
+  agentId: string;
+  questionSummary?: string;
+  chips: DecisionChipOption[];
+  toSeq: number;
 }
 
 export interface EventRecord {
@@ -180,7 +167,6 @@ export interface EventRecord {
   session_id: string;
   agent_id?: string | null;
   kind: string;
-  a2ui_messages?: A2uiMessage[] | null;
   raw_payload?: Record<string, unknown> | null;
   created_at: number;
 }

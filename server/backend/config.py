@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import tomllib
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -98,157 +98,27 @@ def _discover_central_toml() -> Path | None:
     return None
 
 
-try:
-    from config.loader import _merged_gateway_section, derive_gateway_base_url
-except ImportError:  # standalone server install without monorepo config/ package
-    def _merged_gateway_section(cfg: dict[str, Any]) -> dict[str, Any]:
-        hook = cfg.get("hook") if isinstance(cfg.get("hook"), dict) else {}
-        gw = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
-        if not gw:
-            return dict(hook)
-        merged = dict(hook)
-        merged.update(gw)
-        if "enabled" in gw and "gateway_enabled" not in gw:
-            merged["gateway_enabled"] = bool(gw["enabled"])
-        return merged
-
-    def derive_gateway_base_url(hook: dict[str, Any]) -> str:
-        gw = str(hook.get("gateway_url") or "").strip()
-        if gw:
-            return gw.rstrip("/")
-        if hook.get("gateway_enabled"):
-            pub = str(hook.get("public_url") or "").strip().rstrip("/")
-            if pub.endswith("/wake"):
-                return pub[: -len("/wake")].rstrip("/")
-            return pub
-        return ""
-
-
 def _load_central_toml_defaults() -> dict[str, Any]:
-    """Load centralized `agent-tunnel.toml` defaults (lowest precedence; env & .env override)."""
+    """Load centralized `agent-tunnel.toml` defaults via unified `config/loader.py`."""
     cfg_path = _discover_central_toml()
     if not cfg_path:
         return {}
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
     try:
-        with cfg_path.open("rb") as f:
-            raw = tomllib.load(f)
+        from config.loader import load_central_config, resolve_server_settings
+
+        raw = load_central_config(cfg_path)
+        if not isinstance(raw, dict) or not raw:
+            return {}
+        out = resolve_server_settings(raw)
     except Exception:
         return {}
-    if not isinstance(raw, dict):
-        return {}
 
-    net = raw.get("network") or {}
-    srv = raw.get("server") or {}
-    llm = raw.get("llm") or {}
-    pwr = srv.get("power") or {}
-    hook = raw.get("hook") or {}
-    cli = raw.get("client") or {}
-
-    out: dict[str, Any] = {}
-
-    def put(field_name: str, val: Any) -> None:
-        if val is None:
-            return
-        if isinstance(val, str) and not val.strip():
-            return
-        out[field_name] = val
-
-    login = str(net.get("tailnet_login") or "").strip()
-    if login:
-        out["allowed_tailscale_logins"] = [login]
-
-    put("bind_host", srv.get("bind_host"))
-    put("bind_port", srv.get("bind_port"))
-    put("public_base_url", srv.get("public_url"))
-    if "require_tailscale_header" in srv:
-        out["require_tailscale_header"] = bool(srv["require_tailscale_header"])
-    if "dev_local_bypass" in srv:
-        out["dev_local_bypass"] = bool(srv["dev_local_bypass"])
-    put("agy_bin", srv.get("agy_bin"))
-    put("codex_bin", srv.get("codex_bin"))
-    put("opencode_bin", srv.get("opencode_bin"))
-    put("ntfy_base_url", srv.get("ntfy_base_url"))
-    put("ntfy_topic", srv.get("ntfy_topic"))
-    if isinstance(raw.get("agents"), dict) and raw["agents"]:
-        out["custom_agents"] = raw["agents"]
-
-    if isinstance(llm, dict) and llm:
-        if llm.get("enabled", True) and str(llm.get("base_url") or "").strip():
-            model_key = str(llm.get("model") or "").strip()
-            models_map = llm.get("models") if isinstance(llm.get("models"), dict) else {}
-            profile: dict[str, Any] = {}
-            if model_key and isinstance(models_map.get(model_key), dict):
-                profile = dict(models_map[model_key])
-            elif model_key:
-                for prof in models_map.values():
-                    if isinstance(prof, dict) and str(prof.get("alias") or "").strip() == model_key:
-                        profile = dict(prof)
-                        break
-            put("llama_server_url", llm.get("base_url"))
-            put("llama_api_key", llm.get("api_key"))
-            put("llama_model_name", profile.get("alias") or llm.get("model"))
-            put("llama_context_limit", profile.get("context_limit") or llm.get("context_limit"))
-            if "slot_isolation" in llm:
-                out["llama_slot_isolation"] = bool(llm["slot_isolation"])
-            if "slot0_enabled" in llm:
-                out["llama_slot0_enabled"] = bool(llm["slot0_enabled"])
-            put(
-                "llama_slot0_reasoning_effort",
-                profile.get("slot0_reasoning_effort") or llm.get("slot0_reasoning_effort"),
-            )
-            if "slot0_legacy_a2ui_hydrators" in llm:
-                out["llama_slot0_legacy_a2ui_hydrators"] = bool(llm["slot0_legacy_a2ui_hydrators"])
-            put("llama_worker_slot_id", llm.get("worker_slot_id"))
-            put(
-                "llama_worker_reasoning_effort",
-                profile.get("worker_reasoning_effort") or llm.get("worker_reasoning_effort"),
-            )
-        else:
-            out["llama_server_url"] = ""
-            out["llama_slot0_enabled"] = False
-    elif srv.get("llama_server_url"):
-        put("llama_server_url", srv.get("llama_server_url"))
-    if isinstance(srv.get("registered_repos"), list):
-        out["registered_repos"] = [Path(str(p)) for p in srv["registered_repos"] if str(p).strip()]
-
-    cors: list[str] = []
-    if isinstance(srv.get("allowed_cors_origins"), list):
-        cors.extend(str(x).strip().rstrip("/") for x in srv["allowed_cors_origins"] if str(x).strip())
-    cli_pub = str(cli.get("public_url") or "").strip().rstrip("/")
-    if cli_pub and cli_pub not in cors:
-        cors.append(cli_pub)
-    if cors:
-        out["allowed_cors_origins"] = cors
-
-    if "auto_sleep_enabled" in pwr:
-        out["power_auto_sleep_enabled"] = bool(pwr["auto_sleep_enabled"])
-    put("power_idle_timeout_sec", pwr.get("idle_timeout_sec"))
-    put("power_wake_grace_sec", pwr.get("wake_grace_sec"))
-    put("power_approval_grace_sec", pwr.get("approval_grace_sec"))
-    put("power_min_sleep_window_sec", pwr.get("min_sleep_window_sec"))
-    put("power_rtc_lead_sec", pwr.get("rtc_lead_sec"))
-    if pwr.get("vram_tmpfs_path"):
-        out["power_vram_tmpfs_path"] = Path(str(pwr["vram_tmpfs_path"]))
-    put("power_vram_ram_headroom_gib", pwr.get("vram_ram_headroom_gib"))
-    if "check_local_activity" in pwr:
-        out["power_check_local_activity"] = bool(pwr["check_local_activity"])
-
-    gw_sec = _merged_gateway_section(raw)
-    if gw_sec.get("enabled", True):
-        gw_base = derive_gateway_base_url(gw_sec)
-        wake_url = hook.get("public_url") or (f"{gw_base}/wake" if gw_base else None)
-        put("wake_service_url", wake_url)
-        put("wake_service_token", gw_sec.get("token") or gw_sec.get("wake_token"))
-
-    if gw_sec.get("enabled", True) and gw_sec.get("gateway_enabled", False):
-        gateway_base = derive_gateway_base_url(gw_sec)
-        if gateway_base:
-            out["gateway_base_url"] = gateway_base
-            out["notification_public_base_url"] = gateway_base
-        put("gateway_token", gw_sec.get("token") or gw_sec.get("wake_token"))
-        if str(gw_sec.get("ntfy_base_url") or "").strip():
-            out["ntfy_base_url"] = str(gw_sec.get("ntfy_base_url")).strip()
-
+    if isinstance(out.get("registered_repos"), list):
+        out["registered_repos"] = [Path(str(p)) for p in out["registered_repos"] if str(p).strip()]
+    if out.get("power_vram_tmpfs_path"):
+        out["power_vram_tmpfs_path"] = Path(str(out["power_vram_tmpfs_path"]))
     return out
 
 
@@ -284,7 +154,6 @@ class Settings(BaseSettings):
     llama_slot0_reasoning_effort: str = "low"
     llama_slot0_timeout_sec: float = 120.0
     llama_slot0_enabled: bool = True
-    llama_slot0_legacy_a2ui_hydrators: bool = False
     max_concurrent_local_agents: int = 1
     llama_worker_slot_id: int = 1
     llama_worker_reasoning_effort: str = "xhigh"

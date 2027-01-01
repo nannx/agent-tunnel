@@ -234,21 +234,20 @@ class GatewayStore:
 
     async def upsert_event(self, ev: dict) -> int:
         seq_id = int(ev.get("seq_id") or 0)
-        a2ui = ev.get("a2ui_messages", ev.get("a2ui_json"))
         raw = ev.get("raw_payload", ev.get("raw_json"))
         async with self._write_lock:
             if seq_id:
                 await self.conn.execute(
-                    "INSERT OR REPLACE INTO mirror_events (seq_id, session_id, agent_id, kind, a2ui_json, raw_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT OR REPLACE INTO mirror_events (seq_id, session_id, agent_id, kind, raw_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                     (seq_id, str(ev.get("session_id") or ""), ev.get("agent_id"), str(ev.get("kind") or "raw_event"),
-                     _dumps(a2ui) if a2ui is not None else None, _dumps(raw) if raw is not None else None,
+                     _dumps(raw) if raw is not None else None,
                      float(ev.get("created_at") or time.time())),
                 )
             else:
                 cur = await self.conn.execute(
-                    "INSERT INTO mirror_events (session_id, agent_id, kind, a2ui_json, raw_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO mirror_events (session_id, agent_id, kind, raw_json, created_at) VALUES (?, ?, ?, ?, ?)",
                     (str(ev.get("session_id") or ""), ev.get("agent_id"), str(ev.get("kind") or "raw_event"),
-                     _dumps(a2ui) if a2ui is not None else None, _dumps(raw) if raw is not None else None,
+                     _dumps(raw) if raw is not None else None,
                      float(ev.get("created_at") or time.time())),
                 )
                 seq_id = int(cur.lastrowid)
@@ -274,7 +273,6 @@ class GatewayStore:
             "session_id": r["session_id"],
             "agent_id": r["agent_id"],
             "kind": r["kind"],
-            "a2ui_messages": _loads(r["a2ui_json"], None),
             "raw_payload": _loads(r["raw_json"], None),
             "created_at": float(r["created_at"]),
         }

@@ -89,17 +89,18 @@ class WorkerLinkClient:
                     pass
             loop.create_task(_drop_stale(ws))
 
-    async def notify_sleeping(self, next_wake_at: float | None = None) -> None:
+    async def notify_sleeping(self, next_wake_at: float | None = None) -> bool:
         ws = self._active_ws
         if ws is None:
-            return
+            return False
         try:
             async with self._send_lock:
                 await ws.send(
                     json.dumps({"type": "worker_sleeping", "next_wake_at": next_wake_at})
                 )
+            return True
         except Exception:
-            pass
+            return False
 
     async def shutdown(self) -> None:
         self._shutting_down = True
@@ -196,60 +197,13 @@ class WorkerLinkClient:
             return
 
     async def _stream_pump(self, ws: Any, since_seq: int) -> None:
-        live_q = self.store.subscribe_live()
-        live_task: asyncio.Task[None] | None = None
+        async def _send_frame(frame: dict[str, Any]) -> None:
+            await self._send_json(ws, {"type": "stream_frame", "frame": frame})
 
-        async def _live_forward() -> None:
-            try:
-                while True:
-                    frame = await live_q.get()
-                    await self._send_json(ws, {"type": "stream_frame", "frame": frame})
-            except (asyncio.CancelledError, Exception):
-                return
-
-        cursor = since_seq
         try:
-            if cursor > self.store.latest_seq:
-                cursor = 0
-                await self._send_json(
-                    ws,
-                    {
-                        "type": "stream_frame",
-                        "frame": {"kind": "cursor_reset", "latest_seq": self.store.latest_seq},
-                    },
-                )
-            while True:
-                batch = await self.store.get_events_since(
-                    cursor, only_mobile_visible=True, limit=200
-                )
-                for ev in batch:
-                    await self._send_json(
-                        ws, {"type": "stream_frame", "frame": ev.model_dump()}
-                    )
-                    cursor = ev.seq_id
-                if live_task is None and len(batch) < 200:
-                    while not live_q.empty():
-                        try:
-                            live_q.get_nowait()
-                        except asyncio.QueueEmpty:
-                            break
-                    live_task = asyncio.create_task(_live_forward())
-                await self.store.wait_for_events(cursor, timeout=20.0)
-                if self.store.latest_seq == cursor:
-                    await self._send_json(
-                        ws,
-                        {
-                            "type": "stream_frame",
-                            "frame": {"kind": "heartbeat", "latest_seq": cursor},
-                        },
-                    )
+            await self.store.pump_mobile_stream(_send_frame, since_seq=since_seq)
         except asyncio.CancelledError:
             return
-        finally:
-            if live_task is not None:
-                live_task.cancel()
-                await asyncio.gather(live_task, return_exceptions=True)
-            self.store.unsubscribe_live(live_q)
 
     async def _handle_http_request(self, ws: Any, msg: dict[str, Any]) -> None:
         req_id = str(msg.get("req_id") or "")

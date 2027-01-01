@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { A2uiMessageProcessor, type SurfaceState } from '../a2ui/messageProcessor';
 import { apiUrl, wsUrl } from '../config';
 import { mergeChatEntries } from '../utils/chatOrder';
+import { eventToDecisionChips } from '../utils/decisionChips';
 import {
   applyTextClear,
   applyTextDelta,
@@ -12,6 +12,7 @@ import {
 } from './streamLifecycle';
 import type {
   ChatEntry,
+  DecisionChipsState,
   DesktopWakeState,
   DiffFileEntry,
   EventRecord,
@@ -114,8 +115,9 @@ function eventToChatEntry(ev: EventRecord): ChatEntry | null {
 }
 
 export function useEventStream() {
-  const processorRef = useRef(new A2uiMessageProcessor());
-  const [surfaces, setSurfaces] = useState<Record<string, SurfaceState>>({});
+  const [decisionChipsBySession, setDecisionChipsBySession] = useState<
+    Record<string, DecisionChipsState>
+  >({});
   const [fleet, setFleet] = useState<FleetSnapshot | null>(() => loadCachedFleet());
   const [connected, setConnected] = useState(false);
   const [wakeConfig, setWakeConfig] = useState<WakeServiceConfig | null>(() => loadSavedWakeConfig());
@@ -280,9 +282,11 @@ export function useEventStream() {
           ? (detail.chat_entries as EventRecord[])
           : events;
         const parsedChat: ChatEntry[] = [];
+        let latestChips: DecisionChipsState | null = null;
         for (const ev of events) {
-          if (ev.a2ui_messages && ev.a2ui_messages.length > 0) {
-            processorRef.current.processMessages(ev.a2ui_messages);
+          const parsedChips = eventToDecisionChips(ev);
+          if (parsedChips && (!latestChips || parsedChips.toSeq >= latestChips.toSeq)) {
+            latestChips = parsedChips;
           }
         }
         for (const ev of chatSource) {
@@ -290,46 +294,14 @@ export function useEventStream() {
           if (ce) parsedChat.push(ce);
         }
 
-        // Legacy fallback: if a pre-upgrade session has no chat_entry rows yet, synthesize readable history from A2UI cards + blackboard
-        if (parsedChat.length === 0) {
-          const board = (detail.blackboard || []) as Array<{
-            id?: number;
-            sender?: string;
-            summary?: string;
-            created_at?: number;
-          }>;
-          const goalItem = board.find((b) => String(b.summary || '').startsWith('Session Goal:'));
-          if (goalItem) {
-            parsedChat.push({
-              seq_id: 1,
-              session_id: sessionId,
-              agent_id: 'user',
-              entry_type: 'user_prompt',
-              is_initial: true,
-              target: '@session',
-              text: String(goalItem.summary || '').replace(/^Session Goal:\s*/, ''),
-              created_at: goalItem.created_at || Date.now() / 1000,
-            });
-          }
-          const surf = processorRef.current.getSurface(`surface_${sessionId}`);
-          const cards = (surf?.dataModel?.cards as Record<string, Record<string, unknown>>) || {};
-          let syntheticSeq = 10;
-          for (const card of Object.values(cards)) {
-            if (typeof card.body === 'string' && card.body.trim()) {
-              parsedChat.push({
-                seq_id: syntheticSeq++,
-                session_id: sessionId,
-                agent_id: String(card.agentId || 'agent'),
-                provider: typeof card.provider === 'string' ? card.provider : undefined,
-                entry_type: 'agent_message',
-                text: card.body,
-                created_at: Date.now() / 1000,
-              });
-            }
-          }
+        if (latestChips) {
+          const chipsToSet = latestChips;
+          setDecisionChipsBySession((prev) => {
+            const cur = prev[sessionId];
+            if (cur && cur.toSeq > chipsToSet.toSeq) return prev;
+            return { ...prev, [sessionId]: chipsToSet };
+          });
         }
-
-        setSurfaces(processorRef.current.getAllSurfaces());
         setChatBySession((prev) => ({
           ...prev,
           [sessionId]: mergeChatEntries(prev[sessionId] || [], parsedChat),
@@ -547,8 +519,7 @@ export function useEventStream() {
             cursor = 0;
             setLastSeq(0);
             localStorage.setItem(SEQ_STORAGE_KEY, '0');
-            processorRef.current = new A2uiMessageProcessor();
-            setSurfaces({});
+            setDecisionChipsBySession({});
             setChatBySession({});
             setStreamingState(emptyStreamingState());
             void refreshFleet();
@@ -615,9 +586,13 @@ export function useEventStream() {
             setLastSeq(cursor);
             localStorage.setItem(SEQ_STORAGE_KEY, String(cursor));
           }
-          if (ev.a2ui_messages && ev.a2ui_messages.length > 0) {
-            processorRef.current.processMessages(ev.a2ui_messages);
-            setSurfaces(processorRef.current.getAllSurfaces());
+          const parsedChips = eventToDecisionChips(ev);
+          if (parsedChips) {
+            setDecisionChipsBySession((prev) => {
+              const cur = prev[ev.session_id];
+              if (cur && cur.toSeq > parsedChips.toSeq) return prev;
+              return { ...prev, [ev.session_id]: parsedChips };
+            });
           }
           const ce = eventToChatEntry(ev);
           if (ce) {
@@ -678,7 +653,7 @@ export function useEventStream() {
 
   return {
     fleet,
-    surfaces,
+    decisionChipsBySession,
     connected,
     wakeState,
     wakeElapsedSec,

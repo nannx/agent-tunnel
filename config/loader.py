@@ -327,8 +327,8 @@ def derive_gateway_base_url(hook: dict[str, Any]) -> str:
 _derive_gateway_base_url = derive_gateway_base_url
 
 
-def resolve_server_env(cfg: dict[str, Any]) -> dict[str, str]:
-    """Flatten centralized config into `AGENT_TUNNEL_*` environment values for `server/`."""
+def resolve_server_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Single canonical mapping from centralized `agent-tunnel.toml` to `Settings` field names."""
     net = cfg.get("network") or {}
     srv = cfg.get("server") or {}
     llm = cfg.get("llm") or {}
@@ -336,98 +336,117 @@ def resolve_server_env(cfg: dict[str, Any]) -> dict[str, str]:
     hook = cfg.get("hook") or {}
     cli = cfg.get("client") or {}
 
-    env: dict[str, str] = {}
+    out: dict[str, Any] = {}
 
-    def put(key: str, val: Any) -> None:
+    def put(field_name: str, val: Any) -> None:
         if val is None:
             return
-        if isinstance(val, bool):
-            env[key] = "true" if val else "false"
-        elif isinstance(val, (list, dict)):
-            env[key] = json.dumps(val)
-        else:
-            s = str(val).strip()
-            if s != "":
-                env[key] = s
+        if isinstance(val, str) and not val.strip():
+            return
+        out[field_name] = val
 
     login = str(net.get("tailnet_login") or "").strip()
     if login:
-        put("AGENT_TUNNEL_ALLOWED_TAILSCALE_LOGINS", [login])
+        out["allowed_tailscale_logins"] = [login]
 
-    put("AGENT_TUNNEL_BIND_HOST", srv.get("bind_host"))
-    put("AGENT_TUNNEL_BIND_PORT", srv.get("bind_port"))
-    put("AGENT_TUNNEL_PUBLIC_BASE_URL", srv.get("public_url"))
-    put("AGENT_TUNNEL_REQUIRE_TAILSCALE_HEADER", srv.get("require_tailscale_header"))
-    put("AGENT_TUNNEL_DEV_LOCAL_BYPASS", srv.get("dev_local_bypass"))
-    put("AGENT_TUNNEL_AGY_BIN", srv.get("agy_bin"))
-    put("AGENT_TUNNEL_CODEX_BIN", srv.get("codex_bin"))
-    put("AGENT_TUNNEL_OPENCODE_BIN", srv.get("opencode_bin"))
+    put("bind_host", srv.get("bind_host"))
+    put("bind_port", srv.get("bind_port"))
+    put("public_base_url", srv.get("public_url"))
+    if "require_tailscale_header" in srv:
+        out["require_tailscale_header"] = bool(srv["require_tailscale_header"])
+    if "dev_local_bypass" in srv:
+        out["dev_local_bypass"] = bool(srv["dev_local_bypass"])
+    put("agy_bin", srv.get("agy_bin"))
+    put("codex_bin", srv.get("codex_bin"))
+    put("opencode_bin", srv.get("opencode_bin"))
     if isinstance(cfg.get("agents"), dict) and cfg["agents"]:
-        put("AGENT_TUNNEL_CUSTOM_AGENTS", cfg["agents"])
-    put("AGENT_TUNNEL_NTFY_BASE_URL", srv.get("ntfy_base_url"))
-    put("AGENT_TUNNEL_NTFY_TOPIC", srv.get("ntfy_topic"))
+        out["custom_agents"] = cfg["agents"]
+    put("ntfy_base_url", srv.get("ntfy_base_url"))
+    put("ntfy_topic", srv.get("ntfy_topic"))
     if "registered_repos" in srv:
-        put("AGENT_TUNNEL_REGISTERED_REPOS", _str_list(srv.get("registered_repos")))
+        out["registered_repos"] = _str_list(srv.get("registered_repos"))
 
     # Optional orthogonal external LLM endpoint ([llm] takes precedence over legacy [server].llama_server_url)
-    if llm:
+    if isinstance(llm, dict) and llm:
         if llm.get("enabled", True) and str(llm.get("base_url") or "").strip():
             _, llm_profile = _active_llm_profile(cfg)
-            put("AGENT_TUNNEL_LLAMA_SERVER_URL", llm.get("base_url"))
-            put("AGENT_TUNNEL_LLAMA_API_KEY", llm.get("api_key"))
-            put("AGENT_TUNNEL_LLAMA_MODEL_NAME", llm_profile.get("alias") or llm.get("model"))
-            put("AGENT_TUNNEL_LLAMA_CONTEXT_LIMIT", llm_profile.get("context_limit") or llm.get("context_limit"))
-            put("AGENT_TUNNEL_LLAMA_SLOT_ISOLATION", llm.get("slot_isolation"))
-            put("AGENT_TUNNEL_LLAMA_SLOT0_ENABLED", llm.get("slot0_enabled"))
+            put("llama_server_url", llm.get("base_url"))
+            put("llama_api_key", llm.get("api_key"))
+            put("llama_model_name", llm_profile.get("alias") or llm.get("model"))
+            put("llama_context_limit", llm_profile.get("context_limit") or llm.get("context_limit"))
+            if "slot_isolation" in llm:
+                out["llama_slot_isolation"] = bool(llm["slot_isolation"])
+            if "slot0_enabled" in llm:
+                out["llama_slot0_enabled"] = bool(llm["slot0_enabled"])
             put(
-                "AGENT_TUNNEL_LLAMA_SLOT0_REASONING_EFFORT",
+                "llama_slot0_reasoning_effort",
                 llm_profile.get("slot0_reasoning_effort") or llm.get("slot0_reasoning_effort"),
             )
-            put("AGENT_TUNNEL_LLAMA_WORKER_SLOT_ID", llm.get("worker_slot_id"))
+            put("llama_worker_slot_id", llm.get("worker_slot_id"))
             put(
-                "AGENT_TUNNEL_LLAMA_WORKER_REASONING_EFFORT",
+                "llama_worker_reasoning_effort",
                 llm_profile.get("worker_reasoning_effort") or llm.get("worker_reasoning_effort"),
             )
         else:
-            env["AGENT_TUNNEL_LLAMA_SERVER_URL"] = ""
-            env["AGENT_TUNNEL_LLAMA_SLOT0_ENABLED"] = "false"
+            out["llama_server_url"] = ""
+            out["llama_slot0_enabled"] = False
     elif srv.get("llama_server_url"):
-        put("AGENT_TUNNEL_LLAMA_SERVER_URL", srv.get("llama_server_url"))
+        put("llama_server_url", srv.get("llama_server_url"))
 
     cors_origins = _str_list(srv.get("allowed_cors_origins"))
     client_pub = str(cli.get("public_url") or "").strip().rstrip("/")
     if client_pub:
         cors_origins.append(client_pub)
     if cors_origins:
-        put("AGENT_TUNNEL_ALLOWED_CORS_ORIGINS", _dedupe(cors_origins))
+        out["allowed_cors_origins"] = _dedupe(cors_origins)
 
     # Power management settings
-    put("AGENT_TUNNEL_POWER_AUTO_SLEEP_ENABLED", pwr.get("auto_sleep_enabled"))
-    put("AGENT_TUNNEL_POWER_IDLE_TIMEOUT_SEC", pwr.get("idle_timeout_sec"))
-    put("AGENT_TUNNEL_POWER_WAKE_GRACE_SEC", pwr.get("wake_grace_sec"))
-    put("AGENT_TUNNEL_POWER_APPROVAL_GRACE_SEC", pwr.get("approval_grace_sec"))
-    put("AGENT_TUNNEL_POWER_MIN_SLEEP_WINDOW_SEC", pwr.get("min_sleep_window_sec"))
-    put("AGENT_TUNNEL_POWER_RTC_LEAD_SEC", pwr.get("rtc_lead_sec"))
-    put("AGENT_TUNNEL_POWER_VRAM_TMPFS_PATH", pwr.get("vram_tmpfs_path"))
-    put("AGENT_TUNNEL_POWER_VRAM_RAM_HEADROOM_GIB", pwr.get("vram_ram_headroom_gib"))
-    put("AGENT_TUNNEL_POWER_CHECK_LOCAL_ACTIVITY", pwr.get("check_local_activity"))
+    if "auto_sleep_enabled" in pwr:
+        out["power_auto_sleep_enabled"] = bool(pwr["auto_sleep_enabled"])
+    put("power_idle_timeout_sec", pwr.get("idle_timeout_sec"))
+    put("power_wake_grace_sec", pwr.get("wake_grace_sec"))
+    put("power_approval_grace_sec", pwr.get("approval_grace_sec"))
+    put("power_min_sleep_window_sec", pwr.get("min_sleep_window_sec"))
+    put("power_rtc_lead_sec", pwr.get("rtc_lead_sec"))
+    put("power_vram_tmpfs_path", pwr.get("vram_tmpfs_path"))
+    put("power_vram_ram_headroom_gib", pwr.get("vram_ram_headroom_gib"))
+    if "check_local_activity" in pwr:
+        out["power_check_local_activity"] = bool(pwr["check_local_activity"])
 
     gw_sec = _merged_gateway_section(cfg)
     if gw_sec.get("enabled", True):
         gw_base = derive_gateway_base_url(gw_sec)
         wake_url = hook.get("public_url") or (f"{gw_base}/wake" if gw_base else None)
-        put("AGENT_TUNNEL_WAKE_SERVICE_URL", wake_url)
-        put("AGENT_TUNNEL_WAKE_SERVICE_TOKEN", gw_sec.get("token") or gw_sec.get("wake_token"))
+        put("wake_service_url", wake_url)
+        put("wake_service_token", gw_sec.get("token") or gw_sec.get("wake_token"))
 
     if gw_sec.get("enabled", True) and gw_sec.get("gateway_enabled", False):
         gateway_base = derive_gateway_base_url(gw_sec)
         if gateway_base:
-            put("AGENT_TUNNEL_GATEWAY_BASE_URL", gateway_base)
-            put("AGENT_TUNNEL_NOTIFICATION_PUBLIC_BASE_URL", gateway_base)
-        put("AGENT_TUNNEL_GATEWAY_TOKEN", gw_sec.get("token") or gw_sec.get("wake_token"))
+            out["gateway_base_url"] = gateway_base
+            out["notification_public_base_url"] = gateway_base
+        put("gateway_token", gw_sec.get("token") or gw_sec.get("wake_token"))
         if str(gw_sec.get("ntfy_base_url") or "").strip():
-            put("AGENT_TUNNEL_NTFY_BASE_URL", gw_sec.get("ntfy_base_url"))
+            out["ntfy_base_url"] = str(gw_sec.get("ntfy_base_url")).strip()
 
+    return out
+
+
+def resolve_server_env(cfg: dict[str, Any]) -> dict[str, str]:
+    """Flatten centralized config into `AGENT_TUNNEL_*` environment values for `server/`."""
+    env: dict[str, str] = {}
+    for field_name, val in resolve_server_settings(cfg).items():
+        key = f"AGENT_TUNNEL_{field_name.upper()}"
+        if isinstance(val, bool):
+            env[key] = "true" if val else "false"
+        elif isinstance(val, (list, dict)):
+            env[key] = json.dumps(val)
+        elif val == "":
+            env[key] = ""
+        else:
+            s = str(val).strip()
+            if s != "":
+                env[key] = s
     return env
 
 
@@ -457,10 +476,21 @@ def resolve_gateway_env(cfg: dict[str, Any]) -> dict[str, str]:
         except ValueError:
             return "true" if bool(val) else "false"
 
+    gw_public = derive_gateway_base_url(gw_sec)
+    ts_port = gw_sec.get("tailscale_port")
+    if not ts_port and gw_public:
+        from urllib.parse import urlparse
+
+        try:
+            ts_port = urlparse(gw_public).port
+        except ValueError:
+            ts_port = None
+    ts_port = ts_port or 443
+
     return {
         "WAKE_BIND_HOST": str(gw_sec.get("bind_host") or "127.0.0.1"),
         "WAKE_BIND_PORT": str(gw_sec.get("bind_port") or 8787),
-        "WAKE_TAILSCALE_PORT": str(gw_sec.get("tailscale_port") or 443),
+        "WAKE_TAILSCALE_PORT": str(ts_port),
         "WAKE_TAILSCALE_PATH": str(gw_sec.get("tailscale_path") or "/wake"),
         "WAKE_SSH_TARGET": str(gw_sec.get("ssh_target") or ""),
         "WAKE_DESKTOP_MACS": ",".join(_str_list(srv.get("macs"))),
@@ -472,8 +502,8 @@ def resolve_gateway_env(cfg: dict[str, Any]) -> dict[str, str]:
         "WAKE_TOKEN": token,
         "GATEWAY_ENABLED": _bool_str(gw_sec.get("gateway_enabled", False)),
         "GATEWAY_WAKE_ON_APP_OPEN": _bool_str(gw_sec.get("wake_on_app_open", False)),
-        "GATEWAY_UPSTREAM_URL": str(gw_sec.get("upstream_url") or srv.get("public_url") or "").strip(),
-        "GATEWAY_PUBLIC_URL": derive_gateway_base_url(gw_sec),
+        "GATEWAY_UPSTREAM_URL": str(gw_sec.get("upstream_url") or srv.get("public_url") or "").strip().rstrip("/"),
+        "GATEWAY_PUBLIC_URL": gw_public,
         "GATEWAY_TOKEN": token,
         "GATEWAY_NTFY_BASE_URL": str(gw_sec.get("ntfy_base_url") or "").strip(),
     }
