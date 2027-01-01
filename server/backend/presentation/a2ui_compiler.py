@@ -330,7 +330,7 @@ class A2UIPresentationCompiler:
             "command": summary_target,
             "cwd": gate.target.get("cwd") or session.worktree_path,
             "riskLevel": gate.risk_level,
-            "riskNote": gate.target.get("policy_reason") or "Evaluating impact with local Qwen 4...",
+            "riskNote": gate.target.get("policy_reason") or f"Evaluating impact with local {self.slot0.settings.local_agent_label}...",
             "status": gate.status,
         }
         await self._append_card_to_feed(session.id, gate.agent_id, card_id, comp, data)

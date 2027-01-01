@@ -149,6 +149,13 @@ class ProviderDescriptor(BaseModel):
     available: bool = True
     accent: str = "slate"
     builtin: bool = True
+    # Local-GPU (opencode) only: default worker identity derived from
+    # Settings.llama_model_name (see backend.config.local_agent_id_for_model).
+    # The frontend uses these instead of hard-coding qwen4/glimmer, so
+    # `agent-tunnel llm use <profile>` + server restart resyncs every label.
+    default_agent_id: str | None = None
+    default_agent_label: str | None = None
+    default_model: str | None = None
 
 
 class CreateScheduleRequest(BaseModel):

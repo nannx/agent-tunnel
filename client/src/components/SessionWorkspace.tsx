@@ -159,7 +159,7 @@ export function SessionWorkspace({
               <span
                 key={a.id}
                 title={a.current_activity || a.state}
-                className={`px-2 py-0.5 rounded-full border text-[11px] font-mono flex items-center gap-1 ${agentPillClass(a.state, a.provider)}`}
+                className={`px-2 py-0.5 rounded-full border text-[11px] font-mono flex items-center gap-1 ${agentPillClass(a.state, a.provider, providers)}`}
               >
                 {(a.state === 'RUNNING' || a.state === 'QUEUED') && (
                   <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" />
@@ -428,6 +428,7 @@ export function SessionWorkspace({
           <VisualizePane
             sessionId={session.id}
             versions={visualizations}
+            providers={providers}
             onRefresh={onRefreshVisualize}
             onChatPromptFromViz={handlePromptFromViz}
           />

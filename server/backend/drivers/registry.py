@@ -104,18 +104,24 @@ class DriverRegistry:
         out: list[ProviderDescriptor] = []
         for spec in self._specs.values():
             available = True if not spec.requires_llm else self.settings.llm_configured
-            out.append(
-                ProviderDescriptor(
-                    id=spec.id,
-                    display_name=spec.display_name,
-                    description=spec.description,
-                    local_gpu=spec.local_gpu,
-                    requires_llm=spec.requires_llm,
-                    available=available,
-                    accent=spec.accent,
-                    builtin=spec.builtin,
-                )
+            descriptor = ProviderDescriptor(
+                id=spec.id,
+                display_name=spec.display_name,
+                description=spec.description,
+                local_gpu=spec.local_gpu,
+                requires_llm=spec.requires_llm,
+                available=available,
+                accent=spec.accent,
+                builtin=spec.builtin,
             )
+            if spec.id == "opencode":
+                # Single source of truth: Settings.llama_model_name (set by
+                # [llm].model / `agent-tunnel llm use`). Frontend add-agent
+                # labels + preset labels read these, never hard-code qwen4/glimmer.
+                descriptor.default_agent_id = self.settings.local_agent_id
+                descriptor.default_agent_label = self.settings.local_agent_label
+                descriptor.default_model = self.settings.local_agent_model
+            out.append(descriptor)
         return out
 
     def _register_builtins(self) -> None:
@@ -163,6 +169,7 @@ class DriverRegistry:
                     llama_server_url=ctx.worker_llm_url,
                     llama_api_key=ctx.worker_llm_api_key,
                     model=ctx.agent.model or ctx.settings.llama_model_name,
+                    settings=ctx.settings,
                     context_limit=ctx.settings.llama_context_limit,
                     extra_allowed_roots=[ctx.session_viz_dir],
                     **ctx.common_kwargs,

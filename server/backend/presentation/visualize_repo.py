@@ -17,7 +17,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from backend.config import Settings
+from backend.config import Settings, is_slot0_author
 from backend.models import AgentRecord, SessionRecord, VisualizationRecord
 from backend.presentation.llama_slot0 import LlamaSlot0Client
 from backend.store import EventStore
@@ -769,7 +769,7 @@ class VisualizeEngine:
         prev_rec = await self.store.get_visualization(session.id)
         # Preserve rich custom HTML authored directly by a working agent during automatic post-turn runs;
         # the working agent maintains it via `board_update_visualize` or user can click ↻ Refresh (force=True).
-        if not force and prev_rec and prev_rec.author not in ("snapshot", "qwen4-slot0"):
+        if not force and prev_rec and prev_rec.author != "snapshot" and not is_slot0_author(prev_rec.author):
             return prev_rec
 
         agents = await self.store.list_agents(session.id)
@@ -834,7 +834,7 @@ class VisualizeEngine:
                 session.id,
                 title=res.title,
                 mode=res.mode,
-                author="qwen4-slot0",
+                author=self.settings.local_agent_slot0_author,
                 summary=res.change_summary,
                 html=res.body_html,
                 expected_max_version=None if force else started_version,

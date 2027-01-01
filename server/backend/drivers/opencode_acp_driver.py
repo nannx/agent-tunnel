@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from backend.config import Settings
 from backend.drivers.acp_driver import AcpDriver
 
 
@@ -19,23 +20,26 @@ class OpenCodeAcpDriver(AcpDriver):
         state_dir: Path,
         llama_server_url: str,
         llama_api_key: str = "local-llama-key",
-        model: str = "Qwen4-35B-A3B",
+        model: str | None = None,
         context_limit: int = 1048576,
         extra_args: list[str] | None = None,
+        settings: Settings | None = None,
         **kwargs: Any,
     ) -> None:
+        # Model source: explicit arg (registry passes AgentSpec.model or
+        # Settings.llama_model_name) > Settings > last-resort Qwen4 default.
+        self.model = model or (settings.local_agent_model if settings else "Qwen4-35B-A3B")
         super().__init__(
             command=[opencode_bin, "acp", "--log-level", "warn"],
             extra_args=extra_args,
             strip_proxies=True,
-            activity_label=f"Running OpenCode ({model})",
+            activity_label=f"Running OpenCode ({self.model})",
             **kwargs,
         )
         self.opencode_bin = opencode_bin
         self.state_dir = state_dir
         self.llama_server_url = llama_server_url.rstrip("/")
         self.llama_api_key = llama_api_key
-        self.model = model
         self.context_limit = context_limit
 
     def _build_env(self) -> dict[str, str]:

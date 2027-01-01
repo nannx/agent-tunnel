@@ -10,6 +10,7 @@ from typing import Any, Callable, Awaitable
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from backend.config import Settings
 from backend.models import BlackboardItem
 from backend.store import EventStore
 
@@ -17,7 +18,15 @@ logger = logging.getLogger(__name__)
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
-MCP_TOOLS_SPEC: list[dict[str, Any]] = [
+
+def build_mcp_tools_spec(
+    *,
+    local_model: str = "Qwen4-35B-A3B",
+    local_label: str = "Qwen 4",
+    local_id: str = "qwen4",
+) -> list[dict[str, Any]]:
+    """Build session MCP tool specs with local-GPU descriptions derived from active Settings."""
+    return [
     {
         "name": "board_read_state",
         "description": (
@@ -99,7 +108,7 @@ MCP_TOOLS_SPEC: list[dict[str, Any]] = [
         "name": "board_invoke_subagent",
         "description": (
             "Invoke or spawn a peer subagent inside this isolated session and delegate a task to it. "
-            "Use provider='opencode' to call the local dual-RTX-3090 Qwen4-35B-A3B coding agent "
+            f"Use provider='opencode' to call the local dual-RTX-3090 {local_model} coding agent "
             "(zero API cost, 1M context), 'agy' for Antigravity, or 'codex' for Codex. "
             "If agent_id already exists in this session, reuses and steers it. "
             "When wait=true (default), blocks until the subagent completes its turn and returns its response."
@@ -109,17 +118,17 @@ MCP_TOOLS_SPEC: list[dict[str, Any]] = [
             "properties": {
                 "caller": {
                     "type": "string",
-                    "description": "Your agent id (e.g. agy, codex, qwen4)",
+                    "description": f"Your agent id (e.g. agy, codex, {local_id})",
                 },
                 "provider": {
                     "type": "string",
                     "enum": ["opencode", "agy", "codex", "dsh"],
                     "default": "opencode",
-                    "description": "Subagent provider ('opencode' = local Qwen 4 via OpenCode ACP)",
+                    "description": f"Subagent provider ('opencode' = local {local_label} via OpenCode ACP)",
                 },
                 "agent_id": {
                     "type": "string",
-                    "description": "Optional stable name for the subagent (e.g. 'qwen4', 'qwen4_analyst')",
+                    "description": f"Optional stable name for the subagent (e.g. '{local_id}', '{local_id}_analyst')",
                 },
                 "role": {
                     "type": "string",
@@ -186,7 +195,7 @@ MCP_TOOLS_SPEC: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "caller": {"type": "string", "description": "Your agent id (e.g. agy, qwen4, codex)"},
+                "caller": {"type": "string", "description": f"Your agent id (e.g. agy, {local_id}, codex)"},
                 "title": {"type": "string", "minLength": 1, "maxLength": 140},
                 "mode": {
                     "type": "string",
@@ -313,12 +322,16 @@ MCP_TOOLS_SPEC: list[dict[str, Any]] = [
 ]
 
 
+MCP_TOOLS_SPEC: list[dict[str, Any]] = build_mcp_tools_spec()
+
+
 class ScopedBlackboardMCP:
     """Handles token-scoped MCP Blackboard operations backed directly by EventStore SQLite WAL."""
 
     def __init__(
         self,
         store: EventStore,
+        settings: Settings | None = None,
         on_board_event: Callable[[str, BlackboardItem], Awaitable[None]] | None = None,
         on_invoke_subagent: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         on_steer_peer: Callable[..., Awaitable[dict[str, Any]]] | None = None,
@@ -329,6 +342,7 @@ class ScopedBlackboardMCP:
         on_cancel_schedule: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self.store = store
+        self.settings = settings
         self.on_board_event = on_board_event
         self.on_invoke_subagent = on_invoke_subagent
         self.on_steer_peer = on_steer_peer
@@ -384,8 +398,17 @@ class ScopedBlackboardMCP:
             return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {}})
 
         if method == "tools/list":
+            tools = (
+                build_mcp_tools_spec(
+                    local_model=self.settings.local_agent_model,
+                    local_label=self.settings.local_agent_label,
+                    local_id=self.settings.local_agent_id,
+                )
+                if self.settings is not None
+                else MCP_TOOLS_SPEC
+            )
             return JSONResponse(
-                {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS_SPEC}}
+                {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
             )
 
         if method == "tools/call":

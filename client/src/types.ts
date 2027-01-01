@@ -9,6 +9,10 @@ export interface ProviderDescriptor {
   available: boolean;
   accent?: string;
   builtin?: boolean;
+  /** Local-GPU (opencode) only: derived server-side from [llm].model. */
+  default_agent_id?: string | null;
+  default_agent_label?: string | null;
+  default_model?: string | null;
 }
 export type WorkflowPreset =
   | 'manual'

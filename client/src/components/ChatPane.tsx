@@ -609,7 +609,7 @@ export function ChatPane({
           </div>
         )}
 
-        {/* Quick-Reply Decision Chips (hydrated by Qwen 4 Slot 0 when agent asks a question) */}
+        {/* Quick-Reply Decision Chips (hydrated by local Slot 0 when agent asks a question) */}
         {latestChips && activeWorkingAgents.length === 0 && (
           <div className="rounded-2xl border border-indigo-500/30 bg-indigo-950/20 p-3 space-y-2">
             <div className="text-xs font-semibold text-indigo-300">

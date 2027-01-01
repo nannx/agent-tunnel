@@ -656,13 +656,17 @@ PY
       ;;
     use)
       local target_profile="${1:-}"
-      [[ -n "$target_profile" ]] || { err "Usage: agent-tunnel llm use <profile> [--no-restart] [--with-server]"; return 2; }
+      [[ -n "$target_profile" ]] || { err "Usage: agent-tunnel llm use <profile> [--no-restart] [--llama-only] [--with-server]"; return 2; }
       shift
+      # Default: restart both llama + server. The server derives the local
+      # agent id/label (Settings.local_agent_id) from [llm].model at startup,
+      # so a llama-only restart would leave @qwen4/@glimmer labels stale.
       local do_restart=1
-      local restart_server=0
+      local restart_server=1
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --no-restart) do_restart=0; shift ;;
+          --llama-only) restart_server=0; shift ;;
           --with-server) restart_server=1; shift ;;
           *) err "Unknown option for llm use: $1"; return 2 ;;
         esac
@@ -746,10 +750,10 @@ PY
         log "Restarting $LLAMA_UNIT_NAME to load '$target_profile'..."
         systemctl --user restart "$LLAMA_UNIT_NAME"
         if [[ "$restart_server" -eq 1 ]]; then
-          log "Restarting $UNIT_NAME to reload model metadata..."
+          log "Restarting $UNIT_NAME to reload model metadata (local agent id/label)..."
           systemctl --user restart "$UNIT_NAME"
         else
-          log "Tip: run 'agent-tunnel restart' (or pass --with-server) to also refresh server/ metadata."
+          log "Tip: run 'agent-tunnel restart' to also refresh server/ metadata (local agent id/label)."
         fi
       fi
       ;;
@@ -765,8 +769,8 @@ PY
       cat <<'EOF'
 Usage: agent-tunnel llm <command>
   list                          List configured [llm.models.*] profiles & active/live model
-  use <profile> [--no-restart] [--with-server]
-                                Switch [llm].model in agent-tunnel.toml and restart llama-server
+  use <profile> [--no-restart] [--llama-only]
+                                Switch [llm].model in agent-tunnel.toml and restart llama + server
   cmd [--profile <name>]        Print resolved llama-server command line
   start|stop|restart|status|logs Control agent-tunnel-llama.service
 EOF

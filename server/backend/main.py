@@ -88,7 +88,7 @@ def create_app(
     async def on_board_event(session_id: str, item: BlackboardItem) -> None:
         await compiler.emit_board_item(session_id, item)
 
-    blackboard_mcp = ScopedBlackboardMCP(store, on_board_event=on_board_event)
+    blackboard_mcp = ScopedBlackboardMCP(store, settings=cfg, on_board_event=on_board_event)
 
     async def on_driver_event(
         session: SessionRecord, agent: AgentRecord, event: DriverEvent

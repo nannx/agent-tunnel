@@ -406,6 +406,7 @@ export function App() {
         wakeElapsedSec={wakeElapsedSec}
         canWake={canWake}
         localGpu={fleet?.local_gpu}
+        providers={fleet?.providers}
         onOpenSession={(sid) => navigateToSession(sid)}
         onCreateSession={handleCreateSession}
         onResolveGate={handleResolveGate}

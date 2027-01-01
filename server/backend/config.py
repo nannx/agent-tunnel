@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tomllib
 from pathlib import Path
@@ -37,6 +38,48 @@ def _detect_bin(name: str, fallback_paths: list[Path]) -> str:
         if p.is_file():
             return str(p)
     return name
+
+
+def local_agent_id_for_model(model: str) -> str:
+    """Canonical chat/agent id for the local-GPU (opencode) worker, derived from the
+    configured llama model so UI labels follow the model, not a stale preset name.
+
+    e.g. ``Qwen4-35B-A3B`` -> ``qwen4``, ``Muse-Glimmer-1.5-30B-Uncensored`` -> ``glimmer``.
+    This is the *only* place the mapping lives: ``agent-tunnel llm use <profile>``
+    changes ``[llm].model`` -> ``Settings.llama_model_name`` -> this id (on server
+    restart), and presets / provider metadata / MCP hints all derive from it.
+    """
+    m = (model or "").strip().lower()
+    if "glimmer" in m:
+        return "glimmer"
+    if "qwen" in m:
+        return "qwen4"
+    slug = re.sub(r"[^a-z0-9_-]+", "-", m).strip("-_")[:32].strip("-_")
+    return slug or "local"
+
+
+def local_agent_label_for_model(model: str) -> str:
+    """Human display label for the local-GPU worker, derived from the same model.
+
+    e.g. ``Qwen4-35B-A3B`` -> ``Qwen 4``, ``Muse-Glimmer-1.5-30B-Uncensored`` ->
+    ``Glimmer``. Falls back to a title-cased slug for any other model.
+    """
+    m = (model or "").strip().lower()
+    if "glimmer" in m:
+        return "Glimmer"
+    if "qwen4" in m:
+        return "Qwen 4"
+    if "qwen" in m:
+        return "Qwen"
+    slug = re.sub(r"[^a-z0-9_-]+", "-", m).strip("-_")
+    if not slug:
+        return "Local"
+    return " ".join(part.capitalize() for part in re.split(r"[-_]+", slug) if part)
+
+
+def is_slot0_author(author: str) -> bool:
+    """True for Slot-0 (llama) generated Visualize revisions: ``<local-agent-id>-slot0``."""
+    return bool(author) and author.endswith("-slot0")
 
 
 def _discover_central_toml() -> Path | None:
@@ -297,6 +340,26 @@ class Settings(BaseSettings):
     @property
     def llm_configured(self) -> bool:
         return bool(self.llama_server_url and self.llama_server_url.strip())
+
+    @property
+    def local_agent_id(self) -> str:
+        """Chat/agent id for the local-GPU worker (``@qwen4`` / ``@glimmer`` …)."""
+        return local_agent_id_for_model(self.llama_model_name)
+
+    @property
+    def local_agent_label(self) -> str:
+        """Human display label for the local-GPU worker (``Qwen 4`` / ``Glimmer`` …)."""
+        return local_agent_label_for_model(self.llama_model_name)
+
+    @property
+    def local_agent_model(self) -> str:
+        """Configured llama model alias for the local-GPU worker (single source)."""
+        return self.llama_model_name or "local"
+
+    @property
+    def local_agent_slot0_author(self) -> str:
+        """Visualize author marker for Slot-0 revisions (``qwen4-slot0`` / ``glimmer-slot0``)."""
+        return f"{self.local_agent_id}-slot0"
 
     @property
     def effective_client_dist_dir(self) -> Path:

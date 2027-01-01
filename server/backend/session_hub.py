@@ -41,7 +41,12 @@ logger = logging.getLogger(__name__)
 
 DriverFactory = Callable[[SessionRecord, AgentRecord, str, str], AgentDriver]
 
-_SESSION_MCP_HINT = (
+def _build_session_mcp_hint(local_id: str = "qwen4", local_label: str = "Qwen 4") -> str:
+    """Workspace hint, with the local-GPU delegation target derived from the
+    configured llama model (``Settings.local_agent_id`` / ``local_agent_label``).
+    ``_SESSION_MCP_HINT`` below is the Qwen4-default rendering kept for
+    back-compat/tests; live sessions use :meth:`SessionHub._workspace_hint`."""
+    return (
     "\n\n[agent-tunnel workspace instructions:\n"
     "You have a `session_board` MCP server for this isolated session.\n"
     "1. Maintain `Visualize` as a living HTML state: This session has a dedicated Git-versioned `Visualize` pane "
@@ -66,8 +71,8 @@ _SESSION_MCP_HINT = (
     "strictly grounded in verified work.\n"
     "   - Always include 2–4 concrete next-step buttons at the bottom using "
     "`<button class=\"action-btn\" data-chat-prompt=\"...\">Short label</button>` so the user can steer `Chat` in 1 tap.\n"
-    "4. Local Qwen 4 delegation (`@qwen4`, dual RTX 3090, 1M context, zero cloud quota cost): "
-    "Proactively delegate self-contained local work via `board_invoke_subagent(provider=\"opencode\", agent_id=\"qwen4\", prompt=...)` "
+    f"4. Local {local_label} delegation (`@{local_id}`, dual RTX 3090, 1M context, zero cloud quota cost): "
+    f"Proactively delegate self-contained local work via `board_invoke_subagent(provider=\"opencode\", agent_id=\"{local_id}\", prompt=...)` "
     "when handling: (a) bulk codebase/log/SQLite scans across many files, "
     "(b) running test suites and fixing mechanical/lint/type errors, "
     "(c) multi-file boilerplate edits or test fixture generation, "
@@ -78,11 +83,14 @@ _SESSION_MCP_HINT = (
     "this session with a pre-filled prompt—survives daemon restarts and auto-resumes your thread. Use "
     "`board_list_schedules` to inspect upcoming timers (and the desktop's current local time) and "
     "`board_cancel_schedule` to cancel one. Never run `sleep` in bash for delayed follow-ups.]"
-)
+    )
+
+
+_SESSION_MCP_HINT = _build_session_mcp_hint()
 
 
 def derive_fallback_title(prompt: str, max_len: int = 48) -> str:
-    """Instant deterministic Pass 1 title derived from the user's prompt while Qwen 4 summarizes."""
+    """Instant deterministic Pass 1 title derived from the user's prompt while local Slot 0 summarizes."""
     cleaned = " ".join(str(prompt or "").strip().split())
     if not cleaned:
         return "New Session"
@@ -676,7 +684,12 @@ class SessionHub:
         if not session:
             raise KeyError(f"Session not found: {session_id}")
 
-        raw_id = (agent_id or f"{provider}_{uuid.uuid4().hex[:4]}").lstrip("@")
+        default_id = (
+            self.settings.local_agent_id
+            if provider == "opencode"
+            else f"{provider}_{uuid.uuid4().hex[:4]}"
+        )
+        raw_id = (agent_id or default_id).lstrip("@")
         clean_id = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_id)[:32] or f"{provider}_sub"
         clean_caller = (caller or "").lstrip("@").strip()
 
@@ -967,12 +980,13 @@ class SessionHub:
         self.scheduler.notify()
         return {"ok": True, "session_id": session_id, "deleted": True}
 
-    @staticmethod
-    def _workspace_hint(session: SessionRecord) -> str:
+    def _workspace_hint(self, session: SessionRecord) -> str:
+        # Local-GPU delegation target follows the configured llama model.
+        hint = _build_session_mcp_hint(self.settings.local_agent_id, self.settings.local_agent_label)
         if not session.yolo_mode:
-            return _SESSION_MCP_HINT
+            return hint
         repo_note = f" (origin repo: `{session.repo_path}`)" if session.repo_path else ""
-        return _SESSION_MCP_HINT + (
+        return hint + (
             "\n\n[YOLO mode ENABLED for this session: workspace isolation and approval gates are removed. "
             f"Your starting cwd is `{session.worktree_path}`{repo_note}, and you may freely read/edit files "
             "and run commands anywhere on the host as requested by the user.]"
@@ -1133,14 +1147,18 @@ class SessionHub:
     # -----------------------------------------------------------------------
 
     def _default_preset_agents(self, preset: str) -> list[AgentSpec]:
+        # Preset names are kept for API/back-compat; the local worker's chat id
+        # follows the configured llama model (e.g. @glimmer, not stale @qwen4).
+        local_id = self.settings.local_agent_id
+        local_model = self.settings.local_agent_model
         if preset == "agy_qwen4":
             return [
                 AgentSpec(id="agy", provider="agy", role="architect", worktree_mode="session_main"),
-                AgentSpec(id="qwen4", provider="opencode", role="local_worker", worktree_mode="session_main"),
+                AgentSpec(id=local_id, provider="opencode", role="local_worker", model=local_model, worktree_mode="session_main"),
             ]
         if preset == "local_qwen4":
             return [
-                AgentSpec(id="qwen4", provider="opencode", role="local_worker", worktree_mode="session_main"),
+                AgentSpec(id=local_id, provider="opencode", role="local_worker", model=local_model, worktree_mode="session_main"),
             ]
         if preset == "implement_review":
             return [

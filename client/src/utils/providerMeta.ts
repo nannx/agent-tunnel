@@ -58,6 +58,20 @@ export function providerAccentDotClass(provider?: string, providers?: ProviderDe
   return ACCENT_DOT[resolveAccent(provider, providers)] || ACCENT_DOT.indigo;
 }
 
+/** Local-GPU worker identity as advertised by the server (from [llm].model). */
+export function localAgentMeta(providers?: ProviderDescriptor[]): {
+  id: string;
+  label: string;
+  model: string;
+} {
+  const opencode = providers?.find((p) => p.id === 'opencode');
+  return {
+    id: opencode?.default_agent_id || 'local',
+    label: opencode?.default_agent_label || 'Local',
+    model: opencode?.default_model || '',
+  };
+}
+
 export function defaultAgentOption(p: ProviderDescriptor): {
   provider: string;
   label: string;
@@ -66,7 +80,14 @@ export function defaultAgentOption(p: ProviderDescriptor): {
   available: boolean;
 } {
   if (p.id === 'agy') return { provider: 'agy', label: '+ agy', baseId: 'agy', role: 'specialist', available: p.available };
-  if (p.id === 'opencode') return { provider: 'opencode', label: '+ qwen4', baseId: 'qwen4', role: 'local_worker', available: p.available };
+  // Local-GPU worker id/label follow the configured llama model, as
+  // advertised by the server (Settings.local_agent_id / local_agent_label
+  // via ProviderDescriptor.default_agent_*). Fall back to the provider id
+  // only when an older server omits them — never hard-code qwen4/glimmer.
+  if (p.id === 'opencode') {
+    const baseId = p.default_agent_id || p.id;
+    return { provider: 'opencode', label: `+ ${baseId}`, baseId, role: 'local_worker', available: p.available };
+  }
   if (p.id === 'codex') return { provider: 'codex', label: '+ codex', baseId: 'codex', role: 'reviewer', available: p.available };
   return {
     provider: p.id,

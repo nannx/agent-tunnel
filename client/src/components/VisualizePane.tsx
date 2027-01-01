@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { apiUrl } from '../config';
-import type { VisualizationMeta } from '../types';
+import type { ProviderDescriptor, VisualizationMeta } from '../types';
+import { localAgentMeta } from '../utils/providerMeta';
 
 interface Props {
   sessionId: string;
   versions: VisualizationMeta[];
+  providers?: ProviderDescriptor[];
   onRefresh: () => Promise<void>;
   onChatPromptFromViz: (prompt: string, target?: string | null) => void;
 }
@@ -12,9 +14,11 @@ interface Props {
 export function VisualizePane({
   sessionId,
   versions,
+  providers,
   onRefresh,
   onChatPromptFromViz,
 }: Props) {
+  const localAgent = localAgentMeta(providers);
   const latestVersion = versions[0]?.version ?? null;
   const [selectedVersion, setSelectedVersion] = useState<number | 'latest'>('latest');
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
@@ -94,8 +98,8 @@ export function VisualizePane({
   };
 
   const authorBadge = activeMeta
-    ? activeMeta.author === 'qwen4-slot0'
-      ? '✦ Qwen 4'
+    ? activeMeta.author.endsWith('-slot0')
+      ? `✦ ${activeMeta.author.slice(0, -'-slot0'.length).replace(/^\w/, (c) => c.toUpperCase())} (Slot 0)`
       : activeMeta.author === 'snapshot'
         ? 'Snapshot'
         : `★ @${activeMeta.author}`
@@ -144,7 +148,7 @@ export function VisualizePane({
             disabled={refreshing}
             onClick={() => void handleRefresh()}
             className="h-8 px-2.5 rounded-lg bg-indigo-600/25 border border-indigo-500/50 hover:bg-indigo-600/40 text-xs font-medium text-indigo-100 disabled:opacity-50"
-            title="Synthesize a fresh Visualize revision with local Qwen 4"
+            title={`Synthesize a fresh Visualize revision with local ${localAgent.label}`}
           >
             {refreshing ? 'Updating…' : '↻ Refresh'}
           </button>
