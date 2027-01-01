@@ -80,6 +80,7 @@ worker_reasoning_effort = "xhigh"
 auto_sleep_enabled = false
 idle_timeout_sec = 1800
 wake_grace_sec = 180
+lock_grace_sec = 300
 approval_grace_sec = 900
 min_sleep_window_sec = 180
 rtc_lead_sec = 45

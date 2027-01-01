@@ -405,6 +405,7 @@ def resolve_server_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         out["power_auto_sleep_enabled"] = bool(pwr["auto_sleep_enabled"])
     put("power_idle_timeout_sec", pwr.get("idle_timeout_sec"))
     put("power_wake_grace_sec", pwr.get("wake_grace_sec"))
+    put("power_lock_grace_sec", pwr.get("lock_grace_sec"))
     put("power_approval_grace_sec", pwr.get("approval_grace_sec"))
     put("power_min_sleep_window_sec", pwr.get("min_sleep_window_sec"))
     put("power_rtc_lead_sec", pwr.get("rtc_lead_sec"))

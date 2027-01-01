@@ -290,6 +290,7 @@ def create_app(
                 reset_gates,
             )
         hub.start_background_monitors()
+        await power.load_persisted_state()
         power.start()
         if worker_link_ref[0] is not None:
             worker_link_ref[0].start()

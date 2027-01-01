@@ -59,7 +59,7 @@ def build_control_router(ctx: ServerContext) -> APIRouter:
         req: KeepAwakeRequest,
         _user: str = Depends(ctx.verify_tailscale_user),
     ) -> dict[str, Any]:
-        ctx.power.set_keep_awake(req.duration_sec, extend=req.extend)
+        await ctx.power.set_keep_awake_async(req.duration_sec, extend=req.extend)
         snap = await ctx.power.get_status(include_local_check=True)
         return snap.model_dump()
 

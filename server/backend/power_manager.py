@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import shutil
@@ -21,6 +22,9 @@ from backend.store import EventStore
 logger = logging.getLogger(__name__)
 
 _GIB = 1024.0 ** 3
+_META_KEEP_AWAKE_UNTIL = "power.keep_awake_until"
+_PREPARE_DEDUP_SEC = 15.0
+_RESUME_DEDUP_SEC = 30.0
 
 
 def derive_wake_schedule_url(wake_service_url: str | None, override: str | None = None) -> str | None:
@@ -182,12 +186,23 @@ class PowerManager:
         self._vram_probe = vram_probe or self._default_probe_vram_preserve
 
         now = self._now()
+        mono = self._mono()
         self._last_activity_at: float = now
         self._last_activity_reason: str = "startup"
         self._last_wake_at: float | None = None
         self._keep_awake_until: float | None = None
+        self._local_desktop_was_unlocked: bool = False
+        self._local_locked_at: float | None = None
         self._suspend_in_progress: bool = False
         self._last_suspend_attempt_at: float = 0.0
+
+        self._policy_epoch: int = 0
+        self._lifecycle_lock = asyncio.Lock()
+        self._last_prepare_cache: tuple[float, float, dict[str, Any]] | None = None
+        self._last_resume_wall: float | None = None
+        self._last_resume_mono: float | None = None
+        self._monitor_last_wall: float = now
+        self._monitor_last_mono: float = mono
 
         self._monitor_task: asyncio.Task[None] | None = None
         self._dbus_task: asyncio.Task[None] | None = None
@@ -199,11 +214,13 @@ class PowerManager:
         """Reset remote inactivity timer on real user mutations (never on passive polls/heartbeats)."""
         self._last_activity_at = self._now()
         self._last_activity_reason = reason
+        self._policy_epoch += 1
 
     def set_keep_awake(
         self, duration_sec: int | None, *, extend: bool = False
     ) -> float | None:
         """Hold or extend a manual Keep-Awake override (capped at 24h); pass 0 or None to clear."""
+        self._policy_epoch += 1
         if not duration_sec or duration_sec <= 0:
             self._keep_awake_until = None
             return None
@@ -213,6 +230,45 @@ class PowerManager:
         self._keep_awake_until = min(base + int(duration_sec), max_until)
         self.record_user_activity("keep_awake")
         return self._keep_awake_until
+
+    async def set_keep_awake_async(
+        self, duration_sec: int | None, *, extend: bool = False
+    ) -> float | None:
+        """Update Keep-Awake, persist to SQLite across restarts, and immediately acquire OS lock if active."""
+        until = self.set_keep_awake(duration_sec, extend=extend)
+        try:
+            await self.store.set_meta(_META_KEEP_AWAKE_UNTIL, until)
+        except Exception:
+            logger.warning("Could not persist Keep-Awake state to SQLite", exc_info=True)
+        if until is not None:
+            await self.sleep_inhibitor.acquire("__power_policy__")
+        return until
+
+    async def load_persisted_state(self) -> None:
+        """Restore any unexpired Keep-Awake hold persisted in SQLite before a server restart."""
+        try:
+            saved = await self.store.get_meta(_META_KEEP_AWAKE_UNTIL)
+        except Exception:
+            logger.warning("Could not read persisted Keep-Awake state from SQLite", exc_info=True)
+            return
+        if saved is None:
+            return
+        try:
+            until = float(saved)
+        except (TypeError, ValueError):
+            await self.store.set_meta(_META_KEEP_AWAKE_UNTIL, None)
+            return
+        now = self._now()
+        if math.isfinite(until) and until > now:
+            self._keep_awake_until = until
+            self._policy_epoch += 1
+            await self.sleep_inhibitor.acquire("__power_policy__")
+            logger.info(
+                "Restored persisted Keep-Awake hold (%.1f min remaining)",
+                (until - now) / 60.0,
+            )
+        else:
+            await self.store.set_meta(_META_KEEP_AWAKE_UNTIL, None)
 
     def start(self) -> None:
         if self._monitor_task is None or self._monitor_task.done():
@@ -266,6 +322,10 @@ class PowerManager:
                 blockers.append("keep_awake")
             else:
                 self._keep_awake_until = None
+                try:
+                    await self.store.set_meta(_META_KEEP_AWAKE_UNTIL, None)
+                except Exception:
+                    pass
 
         # 4. Post-wake grace window
         if self._last_wake_at is not None and (now - self._last_wake_at) < float(
@@ -281,10 +341,23 @@ class PowerManager:
         ):
             blockers.append("upcoming_schedule")
 
-        # 6. Local desktop activity / external OS sleep block locks
+        # 6. Local desktop activity / external OS sleep block locks + post-lock grace window
         if include_local_check and self.settings.power_check_local_activity:
             local_blockers = await self._local_activity_checker()
             blockers.extend(local_blockers)
+            if "local_desktop_unlocked" in local_blockers:
+                self._local_desktop_was_unlocked = True
+                self._local_locked_at = None
+            elif self._local_desktop_was_unlocked:
+                self._local_desktop_was_unlocked = False
+                self._local_locked_at = now
+
+        if self._local_locked_at is not None:
+            lock_grace_sec = max(0, int(self.settings.power_lock_grace_sec))
+            if lock_grace_sec > 0 and (now - self._local_locked_at) < float(lock_grace_sec):
+                blockers.append("lock_grace")
+            else:
+                self._local_locked_at = None
 
         idle_seconds = max(0, int(now - self._last_activity_at))
         remaining_idle = max(0, int(self.settings.power_idle_timeout_sec) - idle_seconds)
@@ -301,11 +374,11 @@ class PowerManager:
             and not self._suspend_in_progress
         )
 
-        # Compute countdown if only waiting on idle_grace / wake_grace / keep_awake
+        # Compute countdown if only waiting on soft timers (idle/wake/keep_awake/lock_grace)
         hard_blockers = [
             b
             for b in blockers
-            if b not in ("idle_grace", "wake_grace", "keep_awake")
+            if b not in ("idle_grace", "wake_grace", "keep_awake", "lock_grace")
         ]
         seconds_until_sleep: int | None = None
         if self.settings.power_auto_sleep_enabled and not hard_blockers:
@@ -314,6 +387,8 @@ class PowerManager:
                 waits.append(max(0, int(self.settings.power_wake_grace_sec - (now - self._last_wake_at))))
             if self._keep_awake_until is not None:
                 waits.append(max(0, int(self._keep_awake_until - now)))
+            if self._local_locked_at is not None and self.settings.power_lock_grace_sec > 0:
+                waits.append(max(0, int(self.settings.power_lock_grace_sec - (now - self._local_locked_at))))
             seconds_until_sleep = max(waits)
 
         return PowerStatusSnapshot(
@@ -340,76 +415,114 @@ class PowerManager:
     # -----------------------------------------------------------------------
 
     async def prepare_for_sleep(self) -> dict[str, Any]:
-        """Run atomic pre-sleep housekeeping: arm hardware RTC + sync Pi backup schedule."""
-        now = self._now()
-        schedules = await self.store.list_scheduled_events(only_pending=True)
-        next_due = min((s.run_at for s in schedules), default=None)
-        wake_epoch: int | None = None
-        if next_due is not None:
-            wake_epoch = max(int(now) + 15, int(next_due - self.settings.power_rtc_lead_sec))
+        """Run atomic pre-sleep housekeeping (deduplicated across monitor + D-Bus PrepareForSleep)."""
+        async with self._lifecycle_lock:
+            now = self._now()
+            mono = self._mono()
+            if self._last_prepare_cache is not None:
+                prev_wall, prev_mono, prev_res = self._last_prepare_cache
+                if (
+                    0.0 <= (now - prev_wall) < _PREPARE_DEDUP_SEC
+                    and 0.0 <= (mono - prev_mono) < _PREPARE_DEDUP_SEC
+                ):
+                    logger.debug(
+                        "Skipping duplicate prepare_for_sleep within %.1fs dedup window",
+                        _PREPARE_DEDUP_SEC,
+                    )
+                    return dict(prev_res)
 
-        rtc_ok = write_rtc_wakealarm(wake_epoch, path=self.settings.power_rtc_wakealarm_path)
+            self._policy_epoch += 1
+            schedules = await self.store.list_scheduled_events(only_pending=True)
+            next_due = min((s.run_at for s in schedules), default=None)
+            wake_epoch: int | None = None
+            if next_due is not None:
+                wake_epoch = max(int(now) + 15, int(next_due - self.settings.power_rtc_lead_sec))
 
-        # Send a single non-redundant pre-sleep signal to the Edge Gateway / Pi:
-        # 1. Prefer live outbound WSS tunnel (`worker_sleeping` carries `next_wake_at`),
-        # 2. Else HTTP POST `/internal/worker/sleeping` when Gateway is configured,
-        # 3. Else legacy standalone Pi `/wake/schedule` webhook.
-        tunnel_notified = False
-        if self.on_before_sleep is not None:
-            try:
-                tunnel_notified = bool(await self.on_before_sleep(wake_epoch))
-            except Exception:
-                logger.debug("PowerManager on_before_sleep callback failed", exc_info=True)
+            rtc_ok = write_rtc_wakealarm(wake_epoch, path=self.settings.power_rtc_wakealarm_path)
 
-        gateway_notified = tunnel_notified
-        pi_synced = tunnel_notified
-        if not tunnel_notified:
-            if self.settings.gateway_base_url and self.settings.gateway_base_url.strip():
-                gateway_notified = await self._post_gateway_internal(
-                    "sleeping", {"next_wake_at": wake_epoch}
-                )
-                pi_synced = gateway_notified
-            else:
-                pi_synced = await self._sync_schedule_to_pi(wake_epoch)
-        vram = await self._get_cached_vram_status(force=True)
-        logger.info(
-            "Pre-sleep prepared: next_due=%s wake_epoch=%s rtc_ok=%s pi_synced=%s gateway_notified=%s tmpfs_mounted=%s",
-            next_due,
-            wake_epoch,
-            rtc_ok,
-            pi_synced,
-            gateway_notified,
-            vram.tmpfs_mounted,
-        )
-        return {
-            "next_due_at": next_due,
-            "wake_epoch": wake_epoch,
-            "rtc_armed": rtc_ok,
-            "pi_synced": pi_synced,
-            "gateway_notified": bool(gateway_notified),
-            "vram_preserve": vram.model_dump(),
-        }
+            # Send a single non-redundant pre-sleep signal to the Edge Gateway / Pi:
+            # 1. Prefer live outbound WSS tunnel (`worker_sleeping` carries `next_wake_at`),
+            # 2. Else HTTP POST `/internal/worker/sleeping` when Gateway is configured,
+            # 3. Else legacy standalone Pi `/wake/schedule` webhook.
+            tunnel_notified = False
+            if self.on_before_sleep is not None:
+                try:
+                    tunnel_notified = bool(await self.on_before_sleep(wake_epoch))
+                except Exception:
+                    logger.debug("PowerManager on_before_sleep callback failed", exc_info=True)
+
+            gateway_notified = tunnel_notified
+            pi_synced = tunnel_notified
+            if not tunnel_notified:
+                if self.settings.gateway_base_url and self.settings.gateway_base_url.strip():
+                    gateway_notified = await self._post_gateway_internal(
+                        "sleeping", {"next_wake_at": wake_epoch}
+                    )
+                    pi_synced = gateway_notified
+                else:
+                    pi_synced = await self._sync_schedule_to_pi(wake_epoch)
+            vram = await self._get_cached_vram_status(force=True)
+            logger.info(
+                "Pre-sleep prepared: next_due=%s wake_epoch=%s rtc_ok=%s pi_synced=%s gateway_notified=%s tmpfs_mounted=%s",
+                next_due,
+                wake_epoch,
+                rtc_ok,
+                pi_synced,
+                gateway_notified,
+                vram.tmpfs_mounted,
+            )
+            result = {
+                "next_due_at": next_due,
+                "wake_epoch": wake_epoch,
+                "rtc_armed": rtc_ok,
+                "pi_synced": pi_synced,
+                "gateway_notified": bool(gateway_notified),
+                "vram_preserve": vram.model_dump(),
+            }
+            self._last_prepare_cache = (now, mono, result)
+            return dict(result)
 
     async def handle_resume(self) -> None:
-        """Acquire post-wake protection grace window and wake the scheduled-events loop."""
-        self._last_wake_at = self._now()
-        self._suspend_in_progress = False
-        self._last_vram_cache = None
-        self.record_user_activity("system_resume")
-        await self.sleep_inhibitor.acquire("__power_policy__")
-        logger.info(
-            "System resume detected; holding wake grace lock for %ds",
-            self.settings.power_wake_grace_sec,
-        )
-        try:
-            await self.notify_gateway_hello("resume")
-        except Exception:
-            logger.debug("Gateway hello on resume failed", exc_info=True)
-        if self.on_resume is not None:
+        """Acquire post-wake protection grace window and wake the scheduled-events loop (deduplicated)."""
+        async with self._lifecycle_lock:
+            now_wall = self._now()
+            now_mono = self._mono()
+            if (
+                self._last_resume_wall is not None
+                and self._last_resume_mono is not None
+                and 0.0 <= (now_wall - self._last_resume_wall) < _RESUME_DEDUP_SEC
+                and 0.0 <= (now_mono - self._last_resume_mono) < _RESUME_DEDUP_SEC
+            ):
+                logger.debug(
+                    "Ignoring duplicate system resume within %.1fs dedup window",
+                    _RESUME_DEDUP_SEC,
+                )
+                return
+
+            self._last_resume_wall = now_wall
+            self._last_resume_mono = now_mono
+            self._monitor_last_wall = now_wall
+            self._monitor_last_mono = now_mono
+            self._last_prepare_cache = None
+            self._last_wake_at = now_wall
+            self._local_locked_at = None
+            self._suspend_in_progress = False
+            self._last_vram_cache = None
+            self.record_user_activity("system_resume")
+            await self.sleep_inhibitor.acquire("__power_policy__")
+            logger.info(
+                "System resume detected; holding wake grace lock for %ds",
+                self.settings.power_wake_grace_sec,
+            )
             try:
-                await self.on_resume()
+                await self.notify_gateway_hello("resume")
             except Exception:
-                logger.exception("Error in PowerManager on_resume callback")
+                logger.debug("Gateway hello on resume failed", exc_info=True)
+            if self.on_resume is not None:
+                try:
+                    await self.on_resume()
+                except Exception:
+                    logger.exception("Error in PowerManager on_resume callback")
 
     async def notify_gateway_hello(self, reason: str = "resume") -> bool:
         """Notify the 24/7 gateway that this worker is awake (best-effort, never raises)."""
@@ -468,8 +581,8 @@ class PowerManager:
     # -----------------------------------------------------------------------
 
     async def _monitor_loop(self) -> None:
-        last_wall = self._now()
-        last_mono = self._mono()
+        self._monitor_last_wall = self._now()
+        self._monitor_last_mono = self._mono()
         try:
             while not self._shutting_down:
                 await asyncio.sleep(max(1.0, float(self.settings.power_poll_interval_sec)))
@@ -477,27 +590,47 @@ class PowerManager:
                     now_wall = self._now()
                     now_mono = self._mono()
                     # Wall-clock vs monotonic jump detector (>20s skew indicates S3 suspend/resume)
-                    wall_delta = now_wall - last_wall
-                    mono_delta = now_mono - last_mono
-                    last_wall, last_mono = now_wall, now_mono
+                    wall_delta = now_wall - self._monitor_last_wall
+                    mono_delta = now_mono - self._monitor_last_mono
+                    self._monitor_last_wall, self._monitor_last_mono = now_wall, now_mono
                     if wall_delta - mono_delta > 20.0:
                         await self.handle_resume()
                         continue
 
+                    epoch_before = self._policy_epoch
                     snap = await self.get_status(include_local_check=True)
+
+                    # Re-check clock skew in case the kernel froze mid-get_status()
+                    after_wall = self._now()
+                    after_mono = self._mono()
+                    if (after_wall - self._monitor_last_wall) - (after_mono - self._monitor_last_mono) > 20.0:
+                        self._monitor_last_wall, self._monitor_last_mono = after_wall, after_mono
+                        await self.handle_resume()
+                        continue
+
+                    # Discard stale snapshot if resume / keep-awake / user activity mutated state mid-poll
+                    if self._policy_epoch != epoch_before:
+                        continue
 
                     # Sync SleepInhibitor with remote-policy blockers (so KDE PowerDevil also respects our grace)
                     policy_needs_lock = any(
                         b in snap.blockers
-                        for b in ("idle_grace", "wake_grace", "keep_awake", "upcoming_schedule")
+                        for b in ("idle_grace", "wake_grace", "keep_awake", "lock_grace", "upcoming_schedule")
                     ) or any(b.startswith(("active_agents:", "pending_approval:")) for b in snap.blockers)
 
                     if policy_needs_lock:
                         await self.sleep_inhibitor.acquire("__power_policy__")
                     else:
-                        await self.sleep_inhibitor.release("__power_policy__")
+                        # Serialize release with lifecycle lock + re-check epoch so an overlapping
+                        # D-Bus PrepareForSleep(false) resume lock can never be clobbered.
+                        async with self._lifecycle_lock:
+                            if self._policy_epoch != epoch_before:
+                                continue
+                            await self.sleep_inhibitor.release("__power_policy__")
 
                     if snap.can_auto_sleep_now:
+                        if self._policy_epoch != epoch_before:
+                            continue
                         # Cooldown between suspend attempts if logind rejects (e.g., polkit not configured)
                         if (now_wall - self._last_suspend_attempt_at) < 120.0:
                             continue

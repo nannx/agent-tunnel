@@ -500,3 +500,227 @@ async def test_power_monitor_loop_survives_transient_error_and_resume_clears_vra
     finally:
         await pm.shutdown()
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_keep_awake_persists_across_restart_and_expires_cleanly(tmp_path: Path) -> None:
+    clock = FakeClock()
+    cfg = Settings(
+        home_dir=tmp_path / "state",
+        power_auto_sleep_enabled=True,
+        power_idle_timeout_sec=300,
+        power_check_local_activity=False,
+    )
+    cfg.ensure_dirs()
+    store = EventStore(cfg.db_path)
+    await store.open()
+
+    async def _fake_vram() -> VramPreserveStatus:
+        return VramPreserveStatus(tmpfs_mounted=True, ram_safe_for_warm_suspend=True)
+
+    pm1 = PowerManager(
+        settings=cfg,
+        store=store,
+        sleep_inhibitor=SleepInhibitor(),
+        now_fn=clock.now,
+        vram_probe=_fake_vram,
+    )
+    try:
+        until = await pm1.set_keep_awake_async(7200, extend=True)
+        assert until == pytest.approx(clock.now() + 7200.0, abs=1.0)
+        assert await store.get_meta("power.keep_awake_until") == pytest.approx(until, abs=1.0)
+    finally:
+        await pm1.shutdown()
+
+    # Simulated server restart 10 minutes later: new PowerManager loads persisted deadline
+    clock.advance(600)
+    pm2 = PowerManager(
+        settings=cfg,
+        store=store,
+        sleep_inhibitor=SleepInhibitor(),
+        now_fn=clock.now,
+        vram_probe=_fake_vram,
+    )
+    try:
+        await pm2.load_persisted_state()
+        snap = await pm2.get_status()
+        assert snap.keep_awake_until == pytest.approx(until, abs=1.0)
+        assert "keep_awake" in snap.blockers
+        assert snap.can_auto_sleep_now is False
+        assert "__power_policy__" in pm2.sleep_inhibitor.active_sessions
+
+        # Explicit clear removes persisted metadata
+        assert await pm2.set_keep_awake_async(0) is None
+        assert await store.get_meta("power.keep_awake_until") is None
+
+        # Persisted but expired hold is dropped on startup
+        await store.set_meta("power.keep_awake_until", clock.now() - 10.0)
+        await pm2.load_persisted_state()
+        assert pm2._keep_awake_until is None
+        assert await store.get_meta("power.keep_awake_until") is None
+    finally:
+        await pm2.shutdown()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_post_lock_grace_prevents_instant_suspend_on_screen_lock(tmp_path: Path) -> None:
+    clock = FakeClock()
+    unlocked = True
+
+    async def _local_check() -> list[str]:
+        return ["local_desktop_unlocked"] if unlocked else []
+
+    async def _fake_vram() -> VramPreserveStatus:
+        return VramPreserveStatus(tmpfs_mounted=True, ram_safe_for_warm_suspend=True)
+
+    cfg = Settings(
+        home_dir=tmp_path / "state",
+        power_auto_sleep_enabled=True,
+        power_idle_timeout_sec=60,
+        power_lock_grace_sec=300,
+        power_check_local_activity=True,
+    )
+    cfg.ensure_dirs()
+    store = EventStore(cfg.db_path)
+    await store.open()
+
+    pm = PowerManager(
+        settings=cfg,
+        store=store,
+        sleep_inhibitor=SleepInhibitor(),
+        now_fn=clock.now,
+        local_activity_checker=_local_check,
+        vram_probe=_fake_vram,
+    )
+    try:
+        # Advance past 60s remote idle while desktop is still unlocked
+        clock.advance(120)
+        snap = await pm.get_status(include_local_check=True)
+        assert snap.blockers == ["local_desktop_unlocked"]
+        assert snap.can_auto_sleep_now is False
+
+        # Screen locks -> transitions into 300s lock_grace instead of suspending immediately
+        unlocked = False
+        snap = await pm.get_status(include_local_check=True)
+        assert "lock_grace" in snap.blockers
+        assert snap.can_auto_sleep_now is False
+        assert snap.seconds_until_sleep == 300
+
+        # Fleet status (include_local_check=False) also observes lock_grace
+        fleet_snap = await pm.get_status(include_local_check=False)
+        assert "lock_grace" in fleet_snap.blockers
+
+        # Unlocking within grace window resets lock_grace
+        clock.advance(60)
+        unlocked = True
+        snap = await pm.get_status(include_local_check=True)
+        assert snap.blockers == ["local_desktop_unlocked"]
+
+        # Lock again and wait full 300s -> eligible to sleep
+        unlocked = False
+        snap = await pm.get_status(include_local_check=True)
+        assert "lock_grace" in snap.blockers
+        clock.advance(305)
+        snap = await pm.get_status(include_local_check=True)
+        assert snap.blockers == []
+        assert snap.can_auto_sleep_now is True
+    finally:
+        await pm.shutdown()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_dedup_presleep_resume_and_no_resume_lock_clobber_race(tmp_path: Path) -> None:
+    import asyncio
+
+    wall = FakeClock(1_800_000_000.0)
+    mono = FakeClock(1_000.0)
+    rtc_path = tmp_path / "rtc_wakealarm"
+    rtc_path.write_text("", encoding="utf-8")
+
+    before_sleep_calls: list[int | None] = []
+    resume_calls: list[bool] = []
+    entered_local_check = asyncio.Event()
+    release_local_check = asyncio.Event()
+    check_count = 0
+
+    async def _on_before_sleep(wake_epoch: int | None) -> bool:
+        before_sleep_calls.append(wake_epoch)
+        return True
+
+    async def _on_resume() -> None:
+        resume_calls.append(True)
+
+    async def _blocking_local_check() -> list[str]:
+        nonlocal check_count
+        check_count += 1
+        if check_count == 1:
+            entered_local_check.set()
+            await release_local_check.wait()
+        return []
+
+    async def _fake_vram() -> VramPreserveStatus:
+        return VramPreserveStatus(tmpfs_mounted=True, ram_safe_for_warm_suspend=True)
+
+    cfg = Settings(
+        home_dir=tmp_path / "state",
+        power_auto_sleep_enabled=False,
+        power_idle_timeout_sec=60,
+        power_wake_grace_sec=180,
+        power_poll_interval_sec=1.0,
+        power_rtc_wakealarm_path=rtc_path,
+        power_check_local_activity=True,
+    )
+    cfg.ensure_dirs()
+    store = EventStore(cfg.db_path)
+    await store.open()
+
+    pm = PowerManager(
+        settings=cfg,
+        store=store,
+        sleep_inhibitor=SleepInhibitor(),
+        on_before_sleep=_on_before_sleep,
+        on_resume=_on_resume,
+        now_fn=wall.now,
+        mono_fn=mono.now,
+        local_activity_checker=_blocking_local_check,
+        vram_probe=_fake_vram,
+    )
+    try:
+        # 1. Duplicate prepare_for_sleep within 15s is deduplicated
+        res1 = await pm.prepare_for_sleep()
+        wall.advance(0.1)
+        mono.advance(0.1)
+        res2 = await pm.prepare_for_sleep()
+        assert len(before_sleep_calls) == 1
+        assert res1 == res2
+
+        # 2. Simulate _monitor_loop stalled mid-get_status (pre-suspend stale snapshot with policy_needs_lock=False)
+        wall.advance(120)
+        mono.advance(120)
+        pm._monitor_task = asyncio.create_task(pm._monitor_loop())
+        await asyncio.wait_for(entered_local_check.wait(), timeout=3.0)
+
+        # While _monitor_loop is mid-get_status, D-Bus PrepareForSleep(false) calls handle_resume()
+        await pm.handle_resume()
+        assert len(resume_calls) == 1
+        assert "__power_policy__" in pm.sleep_inhibitor.active_sessions
+
+        # Unblock the stale pre-resume _monitor_loop iteration -> must NOT clobber __power_policy__!
+        release_local_check.set()
+        await asyncio.sleep(0.15)
+        assert "__power_policy__" in pm.sleep_inhibitor.active_sessions
+
+        # 3. Duplicate handle_resume within 30s (e.g., monitor skew after D-Bus) is ignored
+        wall.advance(5.0)
+        mono.advance(5.0)
+        await pm.handle_resume()
+        assert len(resume_calls) == 1
+
+        # 4. After handle_resume, a fresh prepare_for_sleep runs again (cache cleared)
+        await pm.prepare_for_sleep()
+        assert len(before_sleep_calls) == 2
+    finally:
+        await pm.shutdown()
+        await store.close()

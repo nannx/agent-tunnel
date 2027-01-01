@@ -196,6 +196,7 @@ class Settings(BaseSettings):
     power_auto_sleep_enabled: bool = False
     power_idle_timeout_sec: int = 1800
     power_wake_grace_sec: int = 180
+    power_lock_grace_sec: int = 300
     power_approval_grace_sec: int = 900
     power_min_sleep_window_sec: int = 180
     power_rtc_lead_sec: int = 45

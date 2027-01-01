@@ -162,6 +162,12 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 );
 
 CREATE INDEX IF NOT EXISTS idx_idempotency_created_at ON idempotency_keys(created_at);
+
+CREATE TABLE IF NOT EXISTS server_meta (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -312,6 +318,39 @@ class EventStore:
     @property
     def latest_seq(self) -> int:
         return self._latest_seq
+
+    # -----------------------------------------------------------------------
+    # Generic Key-Value Server Metadata (e.g., persisted Keep-Awake deadline)
+    # -----------------------------------------------------------------------
+
+    async def get_meta(self, key: str) -> Any | None:
+        async with self.conn.execute(
+            "SELECT value_json FROM server_meta WHERE key = ?", (key,)
+        ) as cur:
+            row = await cur.fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row["value_json"])
+        except (TypeError, ValueError):
+            return None
+
+    async def set_meta(self, key: str, value: Any) -> None:
+        async with self._write_lock:
+            if value is None:
+                await self.conn.execute("DELETE FROM server_meta WHERE key = ?", (key,))
+            else:
+                await self.conn.execute(
+                    """
+                    INSERT INTO server_meta (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, json.dumps(value), time.time()),
+                )
+            await self.conn.commit()
 
     # -----------------------------------------------------------------------
     # Sessions & Scoped MCP Tokens
