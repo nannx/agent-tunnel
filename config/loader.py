@@ -66,6 +66,237 @@ def _dedupe(items: list[str]) -> list[str]:
     return out
 
 
+def _active_llm_profile(cfg: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Return `(active_model_name, profile_dict)` for `[llm.models.<model>]` if configured."""
+    llm = cfg.get("llm") if isinstance(cfg.get("llm"), dict) else {}
+    model_name = str(llm.get("model") or "").strip()
+    models = llm.get("models")
+    if isinstance(models, dict):
+        if model_name and isinstance(models.get(model_name), dict):
+            return model_name, dict(models[model_name])
+        # Fallback: match by explicit alias field inside any profile
+        for key, prof in models.items():
+            if isinstance(prof, dict) and str(prof.get("alias") or "").strip() == model_name and model_name:
+                return str(key), dict(prof)
+    return model_name, {}
+
+
+def _to_bool(val: Any, default: bool) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off", ""):
+        return False
+    raise ValueError(f"Invalid boolean value: {val!r}")
+
+
+def _to_int(val: Any, name: str, default: int) -> int:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid integer for {name}: {val!r}")
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid integer for {name}: {val!r}") from exc
+
+
+def _to_argv_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        return shlex.split(val) if val.strip() else []
+    if isinstance(val, (list, tuple)):
+        return [str(x) for x in val if str(x).strip()]
+    raise ValueError(f"Invalid extra_args value (expected list or string): {val!r}")
+
+
+def _resolve_repo_path(raw: str | Path | None, repo_root: Path) -> Path | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    p = Path(s).expanduser()
+    if not p.is_absolute():
+        p = repo_root / p
+    return p.resolve()
+
+
+def _discover_fallback_gguf(models_dir: Path) -> Path | None:
+    if not models_dir.is_dir():
+        return None
+    candidates: list[Path] = []
+    for p in sorted(models_dir.rglob("*.gguf")):
+        low = p.name.lower()
+        if any(tok in low for tok in ("mmproj", "mtp", "dflash")):
+            continue
+        if "-of-" in low and "-00001-of-" not in low:
+            continue
+        candidates.append(p.resolve())
+    return candidates[0] if candidates else None
+
+
+def resolve_llama_launch_spec(
+    cfg: dict[str, Any],
+    *,
+    repo_root: str | Path | None = None,
+    profile_override: str | None = None,
+) -> dict[str, Any]:
+    """Resolve the complete local `llama-server` command line from `[llm]`, `[llm.local]`, and `[llm.models.*]`.
+
+    Swapping local GPU models only requires changing `[llm].model` in `agent-tunnel.toml`
+    (or running `agent-tunnel llm use <profile>`).
+    """
+    root = Path(repo_root).resolve() if repo_root else Path(__file__).resolve().parent.parent
+    llm = cfg.get("llm") if isinstance(cfg.get("llm"), dict) else {}
+    local = llm.get("local") if isinstance(llm.get("local"), dict) else {}
+    models = llm.get("models") if isinstance(llm.get("models"), dict) else {}
+    available_profiles = sorted(str(k) for k, v in models.items() if isinstance(v, dict))
+
+    if profile_override is not None:
+        target = profile_override.strip()
+        if not target:
+            raise ValueError("Empty profile override specified")
+        if isinstance(models.get(target), dict):
+            model_name, profile = target, dict(models[target])
+        else:
+            # Also allow matching by explicit alias
+            matched: tuple[str, dict[str, Any]] | None = None
+            for key, prof in models.items():
+                if isinstance(prof, dict) and str(prof.get("alias") or "").strip() == target:
+                    matched = (str(key), dict(prof))
+                    break
+            if matched is None:
+                avail = ", ".join(available_profiles) or "(none)"
+                raise ValueError(f"Unknown LLM profile {target!r}. Available profiles: {avail}")
+            model_name, profile = matched
+    else:
+        model_name, profile = _active_llm_profile(cfg)
+        if available_profiles and model_name and not profile:
+            avail = ", ".join(available_profiles)
+            raise ValueError(
+                f"Configured [llm].model {model_name!r} does not match any [llm.models.*] profile. "
+                f"Available profiles: {avail}"
+            )
+
+    merged: dict[str, Any] = dict(local)
+    merged.update(profile)
+
+    bin_path = _resolve_repo_path(merged.get("bin") or ".state/bin/llama/llama-server", root)
+    if bin_path is None:
+        raise ValueError("Unable to resolve llama-server binary path")
+
+    gguf_path = _resolve_repo_path(merged.get("gguf"), root)
+    if gguf_path is None and not available_profiles:
+        gguf_path = _discover_fallback_gguf(root / ".state" / "models")
+
+    alias = str(merged.get("alias") or model_name or (gguf_path.stem if gguf_path else "local-llm")).strip()
+    host = str(merged.get("host") or "127.0.0.1").strip()
+    port = _to_int(merged.get("port"), "port", 8090)
+    ngl = merged.get("ngl", 99)
+    parallel = _to_int(merged.get("parallel"), "parallel", 2)
+    ctx_raw = merged.get("context_limit")
+    if ctx_raw is None:
+        ctx_raw = llm.get("context_limit")
+    ctx_size = _to_int(ctx_raw, "context_limit", 1048576)
+    kv_unified = _to_bool(merged.get("kv_unified"), True)
+    cont_batching = _to_bool(merged.get("cont_batching"), True)
+    raw_fa = merged.get("flash_attn", "on")
+    if isinstance(raw_fa, bool):
+        flash_attn = "on" if raw_fa else "off"
+    else:
+        flash_attn = str(raw_fa).strip() if raw_fa is not None else ""
+    cache_type_k = str(merged["cache_type_k"]).strip() if "cache_type_k" in merged and merged["cache_type_k"] is not None else "q8_0"
+    cache_type_v = str(merged["cache_type_v"]).strip() if "cache_type_v" in merged and merged["cache_type_v"] is not None else "q8_0"
+
+    argv: list[str] = [str(bin_path)]
+    if gguf_path is not None:
+        argv += ["-m", str(gguf_path)]
+    argv += ["--alias", alias, "--host", host, "--port", str(port)]
+    if ngl is not None and str(ngl).strip() != "":
+        argv += ["-ngl", str(ngl)]
+    argv += ["--parallel", str(parallel), "--ctx-size", str(ctx_size)]
+    if kv_unified:
+        argv.append("--kv-unified")
+    if cache_type_k:
+        argv += ["--cache-type-k", cache_type_k]
+    if cache_type_v:
+        argv += ["--cache-type-v", cache_type_v]
+    cache_type_k_swa = str(merged.get("cache_type_k_swa") or "").strip()
+    cache_type_v_swa = str(merged.get("cache_type_v_swa") or "").strip()
+    if cache_type_k_swa:
+        argv += ["--cache-type-k-swa", cache_type_k_swa]
+    if cache_type_v_swa:
+        argv += ["--cache-type-v-swa", cache_type_v_swa]
+    if cont_batching:
+        argv.append("--cont-batching")
+    if flash_attn:
+        argv += ["--flash-attn", flash_attn]
+
+    mmproj_path = _resolve_repo_path(merged.get("mmproj"), root)
+    if mmproj_path is not None:
+        argv += ["--mmproj", str(mmproj_path)]
+
+    draft_path = _resolve_repo_path(merged.get("model_draft"), root)
+    if draft_path is not None:
+        argv += ["--model-draft", str(draft_path)]
+        spec_type = str(merged.get("spec_type") or "").strip()
+        if spec_type:
+            argv += ["--spec-type", spec_type]
+        if merged.get("spec_draft_n_max") is not None:
+            argv += ["--spec-draft-n-max", str(_to_int(merged["spec_draft_n_max"], "spec_draft_n_max", 15))]
+        if merged.get("ngl_draft") is not None:
+            argv += ["-ngld", str(merged["ngl_draft"])]
+
+    # Optional sampling & reasoning defaults
+    for key, flag in (
+        ("temp", "--temp"),
+        ("top_p", "--top-p"),
+        ("top_k", "--top-k"),
+        ("min_p", "--min-p"),
+        ("repeat_penalty", "--repeat-penalty"),
+        ("reasoning_effort", "--reasoning-effort"),
+        ("split_mode", "--split-mode"),
+        ("tensor_split", "--tensor-split"),
+    ):
+        val = merged.get(key)
+        if val is not None and str(val).strip() != "":
+            argv += [flag, str(val)]
+
+    # Append shared [llm.local].extra_args followed by per-profile extra_args
+    argv.extend(_to_argv_list(local.get("extra_args")))
+    argv.extend(_to_argv_list(profile.get("extra_args")))
+
+    # Discover shared libraries (llama bin dir + any bundled cudart-* subdir)
+    lib_dirs: list[str] = [str(bin_path.parent)]
+    if bin_path.parent.is_dir():
+        for child in sorted(bin_path.parent.iterdir()):
+            if child.is_dir() and child.name.startswith("cudart"):
+                lib_dirs.append(str(child))
+
+    return {
+        "model": model_name or alias,
+        "alias": alias,
+        "bin": str(bin_path),
+        "gguf": str(gguf_path) if gguf_path else None,
+        "mmproj": str(mmproj_path) if mmproj_path else None,
+        "model_draft": str(draft_path) if draft_path else None,
+        "context_limit": ctx_size,
+        "host": host,
+        "port": port,
+        "ld_library_path": ":".join(lib_dirs),
+        "argv": argv,
+        "profiles": available_profiles,
+    }
+
+
 def resolve_server_env(cfg: dict[str, Any]) -> dict[str, str]:
     """Flatten centralized config into `AGENT_TUNNEL_*` environment values for `server/`."""
     net = cfg.get("network") or {}
@@ -111,13 +342,22 @@ def resolve_server_env(cfg: dict[str, Any]) -> dict[str, str]:
     # Optional orthogonal external LLM endpoint ([llm] takes precedence over legacy [server].llama_server_url)
     if llm:
         if llm.get("enabled", True) and str(llm.get("base_url") or "").strip():
+            _, llm_profile = _active_llm_profile(cfg)
             put("AGENT_TUNNEL_LLAMA_SERVER_URL", llm.get("base_url"))
             put("AGENT_TUNNEL_LLAMA_API_KEY", llm.get("api_key"))
-            put("AGENT_TUNNEL_LLAMA_MODEL_NAME", llm.get("model"))
-            put("AGENT_TUNNEL_LLAMA_CONTEXT_LIMIT", llm.get("context_limit"))
+            put("AGENT_TUNNEL_LLAMA_MODEL_NAME", llm_profile.get("alias") or llm.get("model"))
+            put("AGENT_TUNNEL_LLAMA_CONTEXT_LIMIT", llm_profile.get("context_limit") or llm.get("context_limit"))
             put("AGENT_TUNNEL_LLAMA_SLOT_ISOLATION", llm.get("slot_isolation"))
             put("AGENT_TUNNEL_LLAMA_SLOT0_ENABLED", llm.get("slot0_enabled"))
+            put(
+                "AGENT_TUNNEL_LLAMA_SLOT0_REASONING_EFFORT",
+                llm_profile.get("slot0_reasoning_effort") or llm.get("slot0_reasoning_effort"),
+            )
             put("AGENT_TUNNEL_LLAMA_WORKER_SLOT_ID", llm.get("worker_slot_id"))
+            put(
+                "AGENT_TUNNEL_LLAMA_WORKER_REASONING_EFFORT",
+                llm_profile.get("worker_reasoning_effort") or llm.get("worker_reasoning_effort"),
+            )
         else:
             env["AGENT_TUNNEL_LLAMA_SERVER_URL"] = ""
             env["AGENT_TUNNEL_LLAMA_SLOT0_ENABLED"] = "false"
@@ -211,8 +451,9 @@ def _dig(cfg: dict[str, Any], dotted: str) -> Any:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Centralized agent-tunnel TOML config loader")
     parser.add_argument("--config", default=None, help="Path to agent-tunnel.toml")
-    parser.add_argument("--component", choices=("server", "hook", "client"), default=None)
-    parser.add_argument("--format", choices=("env", "shell", "json"), default="json")
+    parser.add_argument("--component", choices=("server", "hook", "client", "llama"), default=None)
+    parser.add_argument("--format", choices=("env", "shell", "json", "cmd"), default="json")
+    parser.add_argument("--profile", default=None, help="Optional [llm.models.<profile>] override for --component llama")
     parser.add_argument("--get", default=None, help="Dotted key lookup (e.g. hook.ssh_target)")
     args = parser.parse_args(argv)
 
@@ -235,10 +476,16 @@ def main(argv: list[str] | None = None) -> int:
         data = resolve_hook_env(cfg)
     elif args.component == "client":
         data = resolve_client_config(cfg)
+    elif args.component == "llama":
+        cfg_path = discover_config_path(args.config)
+        repo_root = cfg_path.parent if cfg_path else Path(__file__).resolve().parent.parent
+        data = resolve_llama_launch_spec(cfg, repo_root=repo_root, profile_override=args.profile)
     else:
         data = cfg
 
-    if args.format == "json":
+    if args.format == "cmd" and args.component == "llama":
+        print(" ".join(shlex.quote(x) for x in data["argv"]))
+    elif args.format == "json":
         print(json.dumps(data, indent=2))
     elif args.format == "env":
         for k, v in data.items():

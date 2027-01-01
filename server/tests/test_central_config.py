@@ -9,6 +9,7 @@ from config.loader import (
     load_central_config,
     resolve_client_config,
     resolve_hook_env,
+    resolve_llama_launch_spec,
     resolve_server_env,
 )
 
@@ -210,3 +211,162 @@ slot0_enabled = true
         assert online is True
     finally:
         await mock_http.aclose()
+
+
+def test_central_toml_local_model_profile_switching(tmp_path: Path, monkeypatch) -> None:
+    """Changing only `[llm].model` swaps GGUF, drafter, mmproj, sampling flags, and server Settings."""
+    toml_path = tmp_path / "agent-tunnel.toml"
+    toml_path.write_text(
+        """
+[llm]
+enabled = true
+base_url = "http://127.0.0.1:8090/v1"
+model = "Muse-Glimmer-1.5-30B-Uncensored"
+context_limit = 524288
+slot_isolation = true
+
+[llm.local]
+bin = ".state/bin/llama/llama-server"
+host = "127.0.0.1"
+port = 8090
+parallel = 2
+kv_unified = true
+cont_batching = true
+flash_attn = "on"
+ngl = 99
+cache_type_k = "q8_0"
+cache_type_v = "q8_0"
+
+[llm.models."Muse-Glimmer-1.5-30B-Uncensored"]
+gguf = ".state/models/muse/model-Q6_K_P.gguf"
+mmproj = ".state/models/muse/mmproj-f16.gguf"
+model_draft = ".state/models/muse/dflash-Q8_0.gguf"
+spec_type = "draft-dflash"
+spec_draft_n_max = 15
+ngl_draft = 99
+context_limit = 1048576
+temp = 0.7
+top_p = 0.95
+top_k = 64
+min_p = 0.0
+repeat_penalty = 1.0
+extra_args = ["--jinja", "--image-max-tokens", "4096"]
+
+[llm.models."Qwen4-35B-A3B"]
+gguf = ".state/models/qwen4/qwen4-Q4_K_M.gguf"
+context_limit = 1048576
+slot0_reasoning_effort = "low"
+worker_reasoning_effort = "high"
+""",
+        encoding="utf-8",
+    )
+
+    raw = load_central_config(toml_path)
+    muse = resolve_llama_launch_spec(raw, repo_root=tmp_path)
+    assert muse["alias"] == "Muse-Glimmer-1.5-30B-Uncensored"
+    assert muse["context_limit"] == 1048576
+    assert "--model-draft" in muse["argv"]
+    assert "--spec-type" in muse["argv"] and "draft-dflash" in muse["argv"]
+    assert "--mmproj" in muse["argv"]
+    assert "--jinja" in muse["argv"]
+    assert "--top-k" in muse["argv"] and "64" in muse["argv"]
+
+    # Switch profile without editing anything except [llm].model (or profile_override)
+    qwen = resolve_llama_launch_spec(raw, repo_root=tmp_path, profile_override="Qwen4-35B-A3B")
+    assert qwen["alias"] == "Qwen4-35B-A3B"
+    assert "--model-draft" not in qwen["argv"]
+    assert "--mmproj" not in qwen["argv"]
+    assert qwen["gguf"].endswith("qwen4-Q4_K_M.gguf")
+
+    # Verify Settings() & resolve_server_env() pick up active profile overrides
+    srv_env = resolve_server_env(raw)
+    assert srv_env["AGENT_TUNNEL_LLAMA_MODEL_NAME"] == "Muse-Glimmer-1.5-30B-Uncensored"
+    assert srv_env["AGENT_TUNNEL_LLAMA_CONTEXT_LIMIT"] == "1048576"
+
+    monkeypatch.setenv("AGENT_TUNNEL_CONFIG", str(toml_path))
+    s1 = Settings(_env_file=None)
+    assert s1.llama_model_name == "Muse-Glimmer-1.5-30B-Uncensored"
+    assert s1.llama_context_limit == 1048576
+
+    # Flip 1 line in agent-tunnel.toml -> Settings() reflects Qwen4-35B-A3B profile overrides
+    toml_path.write_text(
+        toml_path.read_text(encoding="utf-8").replace(
+            'model = "Muse-Glimmer-1.5-30B-Uncensored"',
+            'model = "Qwen4-35B-A3B"',
+        ),
+        encoding="utf-8",
+    )
+    s2 = Settings(_env_file=None)
+    assert s2.llama_model_name == "Qwen4-35B-A3B"
+    assert s2.llama_worker_reasoning_effort == "high"
+
+
+def test_local_model_profile_validation_and_edge_cases(tmp_path: Path) -> None:
+    """Verify unknown profiles fail fast, extra_args strings are shell-split, and launcher handles errors."""
+    import subprocess
+    import sys
+    import pytest
+
+    toml_path = tmp_path / "agent-tunnel.toml"
+    toml_path.write_text(
+        """
+[llm] # inline comment
+enabled = true
+base_url = "http://127.0.0.1:8090/v1"
+model = "custom-alias"
+
+[llm.local]
+flash_attn = false
+kv_unified = "false"
+extra_args = "--jinja --threads 8"
+
+[llm.models."real-profile"]
+alias = "custom-alias"
+gguf = "models/real.gguf"
+cache_type_k = ""
+cache_type_v = ""
+extra_args = ["--ctx-checkpoints", "4"]
+""",
+        encoding="utf-8",
+    )
+
+    raw = load_central_config(toml_path)
+    # Alias lookup resolves real-profile cleanly, string extra_args is NOT char-split, bools parsed safely
+    spec = resolve_llama_launch_spec(raw, repo_root=tmp_path)
+    assert spec["model"] == "real-profile"
+    assert spec["alias"] == "custom-alias"
+    assert "--jinja" in spec["argv"] and "--threads" in spec["argv"] and "8" in spec["argv"]
+    assert "j" not in spec["argv"]
+    assert "--flash-attn" in spec["argv"] and "off" in spec["argv"]
+    assert "--kv-unified" not in spec["argv"]
+    assert "--cache-type-k" not in spec["argv"]
+
+    # Unknown profile override must raise ValueError (never silently launch wrong model)
+    with pytest.raises(ValueError, match="Unknown LLM profile"):
+        resolve_llama_launch_spec(raw, repo_root=tmp_path, profile_override="nonexistent")
+
+    # Unknown [llm].model when profiles exist must also raise ValueError
+    raw_bad = load_central_config(toml_path)
+    raw_bad["llm"]["model"] = "typo-model"
+    with pytest.raises(ValueError, match="does not match"):
+        resolve_llama_launch_spec(raw_bad, repo_root=tmp_path)
+
+    # Launcher CLI dry-run & missing-config failure handling
+    launcher = Path(__file__).resolve().parent.parent.parent / "scripts" / "llama-server-launch.py"
+    ok = subprocess.run(
+        [sys.executable, str(launcher), "--config", str(toml_path), "--dry-run"],
+        capture_output=True,
+        text=True,
+    )
+    assert ok.returncode == 0
+    assert "--alias custom-alias" in ok.stdout
+
+    missing = subprocess.run(
+        [sys.executable, str(launcher), "--config", str(tmp_path / "does-not-exist.toml"), "--dry-run"],
+        capture_output=True,
+        text=True,
+    )
+    assert missing.returncode != 0
+    assert "config file not found" in missing.stderr.lower()
+
+

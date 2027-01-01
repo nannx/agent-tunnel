@@ -288,23 +288,18 @@ EOF
   # Optional Step 3c: Only manage local llama-server companion unit when explicitly requested via --with-local-llama
   # (server/ is orthogonal to llama.cpp and connects to any external OpenAI-compatible [llm].base_url)
   local rendered_llama_unit=""
-  local gguf_model=""
   if [[ "$with_local_llama" -eq 1 && -x "$STATE_DIR/bin/llama/llama-server" && -d "$STATE_DIR/models" ]]; then
-    gguf_model="$(find "$STATE_DIR/models" -type f \( -name '*-00001-of-*.gguf' -o -name '*.gguf' \) ! -name '*mmproj*' ! -name '*mtp*' | sort | head -n 1 || true)"
-  fi
-  if [[ -n "$gguf_model" ]]; then
     rendered_llama_unit="$STATE_DIR/systemd/$LLAMA_UNIT_NAME"
     cat > "$STAGING_DIR/$LLAMA_UNIT_NAME" <<EOF
 [Unit]
-Description=agent-tunnel — Local GPU llama-server (Qwen 4 Slot 0 A2UI + Worker Slots)
+Description=agent-tunnel — Local GPU llama-server (Config-Driven Slot 0 A2UI + Worker Slots)
 After=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=$STATE_DIR
-Environment=LD_LIBRARY_PATH=$STATE_DIR/bin/llama
-ExecStart=$STATE_DIR/bin/llama/llama-server -m $gguf_model --alias Qwen4-35B-A3B --host 127.0.0.1 --port 8090 -ngl 99 --parallel 2 --ctx-size 1048576 --kv-unified --cache-type-k q8_0 --cache-type-v q8_0 --cont-batching --flash-attn on
+ExecStart=/usr/bin/python3 $REPO_ROOT/scripts/llama-server-launch.py --config $REPO_ROOT/agent-tunnel.toml
 Restart=always
 RestartSec=5
 
@@ -602,6 +597,183 @@ cmd_deploy() {
   esac
 }
 
+cmd_llm() {
+  local action="${1:-list}"
+  shift || true
+  local cfg_file="$REPO_ROOT/agent-tunnel.toml"
+
+  case "$action" in
+    list)
+      python3 - "$cfg_file" "$REPO_ROOT" <<'PY'
+import json, pathlib, sys, urllib.request
+sys.path.insert(0, sys.argv[2])
+from config.loader import load_central_config, resolve_llama_launch_spec
+
+cfg_path = pathlib.Path(sys.argv[1])
+repo_root = pathlib.Path(sys.argv[2])
+if not cfg_path.is_file():
+    sys.exit(f"ERROR: Config file not found: {cfg_path}")
+cfg = load_central_config(cfg_path, start_dir=repo_root)
+llm = cfg.get("llm") if isinstance(cfg.get("llm"), dict) else {}
+active = str(llm.get("model") or "").strip()
+models = llm.get("models") if isinstance(llm.get("models"), dict) else {}
+
+live_alias = None
+base_url = str(llm.get("base_url") or "http://127.0.0.1:8090/v1").rstrip("/")
+props_url = (base_url[:-3] if base_url.endswith("/v1") else base_url) + "/props"
+try:
+    with urllib.request.urlopen(props_url, timeout=2) as r:
+        live_alias = json.loads(r.read().decode()).get("model_alias")
+except Exception:
+    pass
+
+print(f"Config file : {cfg_path}")
+print(f"Configured  : {active or '(unset)'}")
+print(f"Live server : {live_alias or '(offline)'}")
+print()
+if not models:
+    print("No [llm.models.*] profiles defined in agent-tunnel.toml.")
+    sys.exit(0)
+for name in sorted(models.keys()):
+    mark = "*" if name == active else " "
+    try:
+        spec = resolve_llama_launch_spec(cfg, repo_root=repo_root, profile_override=name)
+    except ValueError as exc:
+        print(f" {mark} {name:38s} INVALID ({exc})")
+        continue
+    gguf = pathlib.Path(spec["gguf"]) if spec.get("gguf") else None
+    exists = "OK" if (gguf and gguf.is_file()) else "MISSING"
+    extras = []
+    if spec.get("model_draft"):
+        d_ok = pathlib.Path(spec["model_draft"]).is_file()
+        extras.append("draft" if d_ok else "draft:MISSING")
+    if spec.get("mmproj"):
+        m_ok = pathlib.Path(spec["mmproj"]).is_file()
+        extras.append("vision" if m_ok else "vision:MISSING")
+    extra_str = f" [{', '.join(extras)}]" if extras else ""
+    print(f" {mark} {name:38s} ctx={spec['context_limit']:<8d} {exists:7s}{extra_str}")
+PY
+      ;;
+    use)
+      local target_profile="${1:-}"
+      [[ -n "$target_profile" ]] || { err "Usage: agent-tunnel llm use <profile> [--no-restart] [--with-server]"; return 2; }
+      shift
+      local do_restart=1
+      local restart_server=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --no-restart) do_restart=0; shift ;;
+          --with-server) restart_server=1; shift ;;
+          *) err "Unknown option for llm use: $1"; return 2 ;;
+        esac
+      done
+      python3 - "$cfg_file" "$REPO_ROOT" "$target_profile" <<'PY'
+import json, os, pathlib, re, shutil, sys, tomllib
+sys.path.insert(0, sys.argv[2])
+from config.loader import load_central_config, resolve_llama_launch_spec
+
+cfg_path = pathlib.Path(sys.argv[1])
+repo_root = pathlib.Path(sys.argv[2])
+target = sys.argv[3].strip()
+
+if not cfg_path.is_file():
+    sys.exit(f"ERROR: Config file not found: {cfg_path}")
+
+cfg = load_central_config(cfg_path, start_dir=repo_root)
+try:
+    spec = resolve_llama_launch_spec(cfg, repo_root=repo_root, profile_override=target)
+except ValueError as exc:
+    sys.exit(f"ERROR: {exc}")
+
+if not spec.get("bin") or not pathlib.Path(spec["bin"]).is_file() or not os.access(spec["bin"], os.X_OK):
+    sys.exit(f"ERROR: llama-server binary missing or not executable: {spec.get('bin')}")
+if not spec.get("gguf") or not pathlib.Path(spec["gguf"]).is_file():
+    sys.exit(f"ERROR: Model GGUF missing on disk for '{target}': {spec.get('gguf')}")
+for opt_key in ("mmproj", "model_draft"):
+    opt_val = spec.get(opt_key)
+    if opt_val and not pathlib.Path(opt_val).is_file():
+        sys.exit(f"ERROR: Configured {opt_key} missing on disk for '{target}': {opt_val}")
+
+canonical_name = spec["model"]
+text = cfg_path.read_text(encoding="utf-8")
+lines = text.splitlines(keepends=True)
+section_re = re.compile(r"^\s*\[\s*([^\[\]#]+?)\s*\]\s*(?:#.*)?$")
+model_re = re.compile(r"^(\s*model\s*=\s*).*?(\s*(?:#.*)?)$")
+
+in_llm = False
+updated = False
+out = []
+for line in lines:
+    m_sec = section_re.match(line)
+    if m_sec:
+        in_llm = (m_sec.group(1).strip() == "llm")
+        out.append(line)
+        continue
+    if in_llm and not updated:
+        m_mod = model_re.match(line.rstrip("\r\n"))
+        if m_mod:
+            nl = "\r\n" if line.endswith("\r\n") else "\n"
+            out.append(f"{m_mod.group(1)}{json.dumps(canonical_name)}{m_mod.group(2)}{nl}")
+            updated = True
+            continue
+    out.append(line)
+
+if not updated:
+    sys.exit("ERROR: Could not find `model = ...` inside `[llm]` section of agent-tunnel.toml")
+
+new_text = "".join(out)
+# Validate rewritten TOML before touching disk
+parsed = tomllib.loads(new_text)
+if (parsed.get("llm") or {}).get("model") != canonical_name:
+    sys.exit("ERROR: Rewritten TOML verification failed")
+
+orig_mode = cfg_path.stat().st_mode & 0o777
+tmp = cfg_path.with_suffix(".toml.tmp")
+fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, orig_mode)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(new_text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, orig_mode)
+    tmp.replace(cfg_path)
+except Exception:
+    tmp.unlink(missing_ok=True)
+    raise
+print(f"Updated [llm].model = {json.dumps(canonical_name)} in {cfg_path}")
+PY
+      if [[ "$do_restart" -eq 1 ]]; then
+        log "Restarting $LLAMA_UNIT_NAME to load '$target_profile'..."
+        systemctl --user restart "$LLAMA_UNIT_NAME"
+        if [[ "$restart_server" -eq 1 ]]; then
+          log "Restarting $UNIT_NAME to reload model metadata..."
+          systemctl --user restart "$UNIT_NAME"
+        else
+          log "Tip: run 'agent-tunnel restart' (or pass --with-server) to also refresh server/ metadata."
+        fi
+      fi
+      ;;
+    cmd)
+      python3 "$REPO_ROOT/scripts/llama-server-launch.py" --config "$cfg_file" --dry-run "$@"
+      ;;
+    start)   systemctl --user start "$LLAMA_UNIT_NAME" ;;
+    stop)    systemctl --user stop "$LLAMA_UNIT_NAME" ;;
+    restart) systemctl --user restart "$LLAMA_UNIT_NAME" ;;
+    status)  systemctl --user status "$LLAMA_UNIT_NAME" --no-pager ;;
+    logs)    journalctl --user -u "$LLAMA_UNIT_NAME" -f ;;
+    *)
+      cat <<'EOF'
+Usage: agent-tunnel llm <command>
+  list                          List configured [llm.models.*] profiles & active/live model
+  use <profile> [--no-restart] [--with-server]
+                                Switch [llm].model in agent-tunnel.toml and restart llama-server
+  cmd [--profile <name>]        Print resolved llama-server command line
+  start|stop|restart|status|logs Control agent-tunnel-llama.service
+EOF
+      ;;
+  esac
+}
+
 cmd_main() {
   local subcmd="${1:-help}"
   shift || true
@@ -609,6 +781,7 @@ cmd_main() {
     install)   cmd_install "$@" ;;
     uninstall) cmd_uninstall "$@" ;;
     deploy)    cmd_deploy "$@" ;;
+    llm)       cmd_llm "$@" ;;
     audit)     cmd_audit "$@" ;;
     start)     systemctl --user start "$UNIT_NAME" ;;
     stop)      systemctl --user stop "$UNIT_NAME" ;;
@@ -623,6 +796,8 @@ Commands:
   install [opts]         Atomically install deps, build client, link systemd & CLI shim
   uninstall [opts]       Atomically stop service, prune Git worktrees, remove symlinks & .state/
   deploy [server|hook|client|all]  Deploy individual component(s) using centralized agent-tunnel.toml
+  llm [list|use|cmd|start|stop|restart|status|logs]
+                         Manage and swap config-driven local GPU models
   audit                  Report exact centralized state & external symlink footprint
   start|stop|restart|status|logs Control server systemd user service
 EOF

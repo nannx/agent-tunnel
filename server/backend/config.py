@@ -103,21 +103,37 @@ def _load_central_toml_defaults() -> dict[str, Any]:
     if isinstance(raw.get("agents"), dict) and raw["agents"]:
         out["custom_agents"] = raw["agents"]
 
-    if llm:
+    if isinstance(llm, dict) and llm:
         if llm.get("enabled", True) and str(llm.get("base_url") or "").strip():
+            model_key = str(llm.get("model") or "").strip()
+            models_map = llm.get("models") if isinstance(llm.get("models"), dict) else {}
+            profile: dict[str, Any] = {}
+            if model_key and isinstance(models_map.get(model_key), dict):
+                profile = dict(models_map[model_key])
+            elif model_key:
+                for prof in models_map.values():
+                    if isinstance(prof, dict) and str(prof.get("alias") or "").strip() == model_key:
+                        profile = dict(prof)
+                        break
             put("llama_server_url", llm.get("base_url"))
             put("llama_api_key", llm.get("api_key"))
-            put("llama_model_name", llm.get("model"))
-            put("llama_context_limit", llm.get("context_limit"))
+            put("llama_model_name", profile.get("alias") or llm.get("model"))
+            put("llama_context_limit", profile.get("context_limit") or llm.get("context_limit"))
             if "slot_isolation" in llm:
                 out["llama_slot_isolation"] = bool(llm["slot_isolation"])
             if "slot0_enabled" in llm:
                 out["llama_slot0_enabled"] = bool(llm["slot0_enabled"])
-            put("llama_slot0_reasoning_effort", llm.get("slot0_reasoning_effort"))
+            put(
+                "llama_slot0_reasoning_effort",
+                profile.get("slot0_reasoning_effort") or llm.get("slot0_reasoning_effort"),
+            )
             if "slot0_legacy_a2ui_hydrators" in llm:
                 out["llama_slot0_legacy_a2ui_hydrators"] = bool(llm["slot0_legacy_a2ui_hydrators"])
             put("llama_worker_slot_id", llm.get("worker_slot_id"))
-            put("llama_worker_reasoning_effort", llm.get("worker_reasoning_effort"))
+            put(
+                "llama_worker_reasoning_effort",
+                profile.get("worker_reasoning_effort") or llm.get("worker_reasoning_effort"),
+            )
         else:
             out["llama_server_url"] = ""
             out["llama_slot0_enabled"] = False
