@@ -1,4 +1,12 @@
+import { useEffect, useState } from 'react';
 import type { DesktopWakeState, GatewayStatus, PowerStatusSnapshot } from '../types';
+import {
+  formatKeepAwakeRemaining,
+  formatKeepAwakeUntilClock,
+  isKeepAwakeAtMax,
+  KEEP_AWAKE_STEP_SEC,
+} from '../utils/keepAwakeFormat';
+import { formatNextWakeShort, formatScheduleTime } from '../utils/scheduleFormat';
 
 interface ControlsProps {
   variant: 'full' | 'compact';
@@ -11,8 +19,78 @@ interface ControlsProps {
   canWake?: boolean;
   onWakeDesktop?: () => Promise<void>;
   onSleepNow?: () => Promise<void>;
-  onKeepAwake?: (durationSec: number | null) => Promise<void>;
+  onKeepAwake?: (durationSec: number | null, extend?: boolean) => Promise<void>;
   onToggleWakeOnAppOpen?: (enabled: boolean) => Promise<void>;
+}
+
+function KeepAwakeControl({
+  power,
+  onKeepAwake,
+  allowStart = true,
+}: {
+  power?: PowerStatusSnapshot;
+  onKeepAwake?: (durationSec: number | null, extend?: boolean) => Promise<void>;
+  allowStart?: boolean;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const untilSec = power?.keep_awake_until ?? null;
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    if (!untilSec) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, [untilSec]);
+
+  if (!onKeepAwake) return null;
+
+  const remaining = formatKeepAwakeRemaining(untilSec, nowMs);
+  if (remaining && untilSec) {
+    const atMax = isKeepAwakeAtMax(untilSec, nowMs);
+    const clock = formatKeepAwakeUntilClock(untilSec);
+    return (
+      <span className="inline-flex items-center rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 overflow-hidden">
+        <button
+          type="button"
+          disabled={atMax}
+          onClick={() => void onKeepAwake(KEEP_AWAKE_STEP_SEC, true)}
+          title={
+            atMax
+              ? `Keep awake active until ${clock} (24h max reached)`
+              : `Keeping desktop awake until ${clock} — click to add +1 hr`
+          }
+          className="px-2 py-0.5 hover:bg-emerald-500/25 disabled:opacity-60 disabled:cursor-not-allowed transition"
+        >
+          ⏱ {remaining}
+          {!atMax ? ' · +1hr' : ''}
+        </button>
+        <button
+          type="button"
+          onClick={() => void onKeepAwake(null)}
+          title="Release Keep Awake hold"
+          aria-label="Release Keep Awake hold"
+          className="px-1.5 py-0.5 border-l border-emerald-500/35 hover:bg-emerald-500/30 transition"
+        >
+          ✕
+        </button>
+      </span>
+    );
+  }
+
+  if (allowStart && power?.auto_sleep_enabled) {
+    return (
+      <button
+        type="button"
+        onClick={() => void onKeepAwake(KEEP_AWAKE_STEP_SEC, true)}
+        title="Keep desktop awake (+1 hr per click)"
+        className="px-2 py-0.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
+      >
+        +1hr
+      </button>
+    );
+  }
+
+  return null;
 }
 
 /**
@@ -34,6 +112,12 @@ export function WorkerStatusControls({
   onToggleWakeOnAppOpen,
 }: ControlsProps) {
   if (gateway?.enabled) {
+    const nextWakeEpoch = gateway.next_wake_at || power?.next_scheduled_wake_at || null;
+    const nextWakeShort = formatNextWakeShort(nextWakeEpoch);
+    const nextWakeTitle = nextWakeEpoch
+      ? `Scheduled desktop wake armed for ${formatScheduleTime(nextWakeEpoch)}`
+      : undefined;
+
     const queuedBadge =
       gateway.queued_commands > 0 ? (
         <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/35">
@@ -61,13 +145,15 @@ export function WorkerStatusControls({
         <button
           type="button"
           onClick={() => void onWakeDesktop?.()}
+          title={nextWakeTitle}
           className={`px-2 py-0.5 rounded-full border text-[11px] font-mono ${
             gateway.worker_state === 'degraded'
               ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
               : 'bg-slate-500/15 text-slate-300 border-slate-500/35'
           }`}
         >
-          PC {gateway.worker_state} · Wake
+          PC {gateway.worker_state}
+          {nextWakeShort ? ` · ⏰ ${nextWakeShort}` : ' · Wake'}
           {gateway.queued_commands > 0 ? ` · ${gateway.queued_commands} queued` : ''}
         </button>
       );
@@ -80,25 +166,15 @@ export function WorkerStatusControls({
             <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
               ● PC awake
             </span>
-            {power?.keep_awake_until && onKeepAwake ? (
-              <button
-                type="button"
-                onClick={() => void onKeepAwake(null)}
-                title="Click to release Keep Awake override"
-                className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-500/40"
+            {nextWakeShort && (
+              <span
+                title={nextWakeTitle}
+                className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-500/35"
               >
-                hold ✕
-              </button>
-            ) : power?.auto_sleep_enabled && onKeepAwake ? (
-              <button
-                type="button"
-                onClick={() => void onKeepAwake(3600)}
-                title="Keep desktop awake for 1 hour"
-                className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
-              >
-                +1h
-              </button>
-            ) : null}
+                ⏰ {nextWakeShort}
+              </span>
+            )}
+            <KeepAwakeControl power={power} onKeepAwake={onKeepAwake} />
             {onSleepNow && (
               <button
                 type="button"
@@ -126,9 +202,10 @@ export function WorkerStatusControls({
           <button
             type="button"
             onClick={() => void onWakeDesktop?.()}
+            title={nextWakeTitle || 'Click to wake desktop via Wake-on-LAN'}
             className="px-2 py-0.5 rounded-full bg-slate-500/15 text-slate-300 border border-slate-500/35"
           >
-            PC sleeping · Wake PC
+            PC sleeping{nextWakeShort ? ` · next wake ${nextWakeShort}` : ' · Wake PC'}
           </button>
         )}
         {queuedBadge}
@@ -181,34 +258,12 @@ export function WorkerStatusControls({
 
   return (
     <>
-      {power?.keep_awake_until && onKeepAwake ? (
-        <button
-          type="button"
-          onClick={() => void onKeepAwake(null)}
-          title="Click to release Keep Awake override"
-          className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-500/40"
-        >
-          hold ✕
-        </button>
-      ) : (
-        <>
-          {sleepInhibited && (
-            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-              awake
-            </span>
-          )}
-          {connected && power?.auto_sleep_enabled && onKeepAwake && (
-            <button
-              type="button"
-              onClick={() => void onKeepAwake(3600)}
-              title="Keep desktop awake for 1 hour"
-              className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
-            >
-              +1h
-            </button>
-          )}
-        </>
+      {!power?.keep_awake_until && sleepInhibited && (
+        <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+          awake
+        </span>
       )}
+      <KeepAwakeControl power={power} onKeepAwake={onKeepAwake} allowStart={connected} />
       {connected && onSleepNow && (power?.auto_sleep_enabled || canWake) && (
         <button
           type="button"

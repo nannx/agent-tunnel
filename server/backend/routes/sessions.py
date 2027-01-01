@@ -154,6 +154,7 @@ def build_sessions_router(ctx: ServerContext) -> APIRouter:
                 prompt=req.prompt,
                 delay_seconds=req.delay_seconds,
                 run_at=req.run_at,
+                cron_expr=req.cron_expr,
                 label=req.label,
                 repeat_interval_seconds=req.repeat_interval_seconds,
                 max_runs=req.max_runs,

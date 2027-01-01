@@ -200,12 +200,17 @@ class PowerManager:
         self._last_activity_at = self._now()
         self._last_activity_reason = reason
 
-    def set_keep_awake(self, duration_sec: int | None) -> float | None:
-        """Hold a temporary manual Keep-Awake override; pass 0 or None to clear."""
+    def set_keep_awake(
+        self, duration_sec: int | None, *, extend: bool = False
+    ) -> float | None:
+        """Hold or extend a manual Keep-Awake override (capped at 24h); pass 0 or None to clear."""
         if not duration_sec or duration_sec <= 0:
             self._keep_awake_until = None
             return None
-        self._keep_awake_until = self._now() + int(duration_sec)
+        now = self._now()
+        max_until = now + 86400.0
+        base = max(now, self._keep_awake_until or 0.0) if extend else now
+        self._keep_awake_until = min(base + int(duration_sec), max_until)
         self.record_user_activity("keep_awake")
         return self._keep_awake_until
 

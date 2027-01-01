@@ -402,10 +402,11 @@ def create_app(
             if candidate.name == "runtime-config.json":
                 raise HTTPException(status_code=401, detail="Authentication required")
             if full_path and candidate.is_file() and str(candidate).startswith(str(client_dist.resolve())):
-                return FileResponse(candidate)
+                headers = {"Cache-Control": "no-cache"} if candidate.name in ("sw.js", "index.html", "manifest.webmanifest") else None
+                return FileResponse(candidate, headers=headers)
             index = client_dist / "index.html"
             if index.is_file():
-                return FileResponse(index)
+                return FileResponse(index, headers={"Cache-Control": "no-cache"})
             return JSONResponse({"status": "agent-tunnel server running (client not bundled locally)"})
 
     return app

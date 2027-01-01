@@ -245,7 +245,8 @@ def build_mcp_tools_spec(
             "Register a persistent scheduled wakeup timer for THIS session's master agent (e.g. recheck "
             "a stock tomorrow morning at 9:00 AM). Stored in SQLite so it survives daemon restarts and "
             "auto-revives the master agent with the pre-filled `prompt` when due. Only the session master "
-            "agent may register schedules. Provide either `delay_seconds` OR ISO-8601 `run_at` (naive "
+            "agent may register schedules. Provide exactly one of `cron_expr` (DST-safe 5-field cron "
+            "like '0 8 * * *' or '0 8 * * 1-5'), `delay_seconds`, or ISO-8601 `run_at` (naive "
             "timestamps use the desktop's local timezone)."
         ),
         "inputSchema": {
@@ -258,16 +259,21 @@ def build_mcp_tools_spec(
                     "maxLength": 8000,
                     "description": "Self-contained prompt delivered to the master agent when the timer fires",
                 },
+                "cron_expr": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Standard 5-field local-time cron expression (e.g. '0 8 * * *' daily 8am, '0 8 * * 1-5' weekdays 8am); mutually exclusive with `delay_seconds` and `run_at`",
+                },
                 "delay_seconds": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 31536000,
-                    "description": "Seconds from now to fire (mutually exclusive with `run_at`)",
+                    "description": "Seconds from now to fire (mutually exclusive with `run_at` and `cron_expr`)",
                 },
                 "run_at": {
                     "type": "string",
                     "maxLength": 64,
-                    "description": "Absolute ISO-8601 timestamp (e.g. '2026-12-16T09:00:00-08:00'; mutually exclusive with `delay_seconds`)",
+                    "description": "Absolute ISO-8601 timestamp (e.g. '2026-12-16T09:00:00-08:00'; mutually exclusive with `delay_seconds` and `cron_expr`)",
                 },
                 "label": {
                     "type": "string",
@@ -642,6 +648,7 @@ class ScopedBlackboardMCP:
                 prompt=str(args["prompt"]),
                 delay_seconds=int(args["delay_seconds"]) if args.get("delay_seconds") is not None else None,
                 run_at=str(args["run_at"]) if args.get("run_at") is not None else None,
+                cron_expr=str(args["cron_expr"]) if args.get("cron_expr") is not None else None,
                 label=str(args.get("label") or ""),
                 repeat_interval_seconds=int(repeat_raw) if repeat_raw is not None else None,
                 max_runs=int(args["max_runs"]) if args.get("max_runs") is not None else None,

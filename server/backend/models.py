@@ -91,6 +91,7 @@ class UpdateYoloModeRequest(BaseModel):
 
 class KeepAwakeRequest(BaseModel):
     duration_sec: int | None = Field(default=3600, ge=0, le=86400)
+    extend: bool = False
 
 
 class SleepNowRequest(BaseModel):
@@ -163,6 +164,7 @@ class CreateScheduleRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=8000)
     delay_seconds: int | None = Field(default=None, ge=1, le=31_536_000)
     run_at: str | None = Field(default=None, max_length=64)
+    cron_expr: str | None = Field(default=None, max_length=120)
     label: str = Field(default="", max_length=120)
     repeat_interval_seconds: int | None = Field(default=None, ge=1, le=31_536_000)
     max_runs: int | None = Field(default=None, ge=1, le=1000)
@@ -261,6 +263,7 @@ class ScheduledEventRecord(BaseModel):
     label: str = ""
     prompt: str
     run_at: float
+    cron_expr: str | None = None
     repeat_interval_sec: int | None = None
     max_runs: int | None = None
     run_count: int = 0

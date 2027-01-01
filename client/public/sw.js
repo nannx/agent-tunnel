@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'agent-tunnel-shell-v3';
+const SHELL_CACHE = 'agent-tunnel-shell-v4';
 const CORE_SHELL_URLS = ['/', '/manifest.webmanifest', '/runtime-config.json'];
 
 self.addEventListener('install', (event) => {
@@ -25,10 +25,10 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-function fetchWithTimeout(request, timeoutMs) {
+function fetchWithTimeout(request, timeoutMs, init) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('network_timeout')), timeoutMs);
-    fetch(request)
+    fetch(request, init)
       .then((res) => {
         clearTimeout(timer);
         resolve(res);
@@ -59,10 +59,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // SPA navigations: fast network-first (2.2s timeout), instant fallback to cached PWA shell while desktop sleeps
+  // SPA navigations: fast network-first (2.2s timeout, bypassing HTTP cache), instant fallback to cached PWA shell while desktop sleeps
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetchWithTimeout(request, 2200)
+      fetchWithTimeout(request, 2200, { cache: 'no-cache' })
         .then((res) => {
           if (res && res.ok) {
             const copy = res.clone();

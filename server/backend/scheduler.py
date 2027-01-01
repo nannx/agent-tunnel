@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
+import os
+from pathlib import Path
 import time
 import uuid
 from typing import Any, Awaitable, Callable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from backend.models import AgentRecord, BlackboardItem, ScheduledEventRecord, SessionRecord
 from backend.store import EventStore
@@ -17,13 +20,195 @@ logger = logging.getLogger(__name__)
 MAX_PENDING_SCHEDULES_PER_SESSION = 25
 _MASTER_ROLES = frozenset({"master", "lead", "architect", "implementer", "worker"})
 
+_CRON_ALIASES = {
+    "@hourly": "0 * * * *",
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@weekly": "0 0 * * 0",
+    "@monthly": "0 0 1 * *",
+    "@weekdays": "0 8 * * 1-5",
+}
+_MONTH_NAMES = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_DOW_NAMES = {
+    "sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6,
+}
+
 
 def local_tz():
+    """Return DST-aware local IANA ZoneInfo when detectable, else system fixed offset."""
+    candidates: list[str] = []
+    env_tz = (os.environ.get("TZ") or "").strip().lstrip(":")
+    if env_tz:
+        candidates.append(env_tz)
+    try:
+        real = os.path.realpath("/etc/localtime")
+        marker = "/zoneinfo/"
+        if marker in real:
+            candidates.append(real.split(marker, 1)[1])
+    except OSError:
+        pass
+    try:
+        etc_tz = Path("/etc/timezone").read_text(encoding="utf-8").strip()
+        if etc_tz:
+            candidates.append(etc_tz)
+    except OSError:
+        pass
+    for name in candidates:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            continue
     return datetime.now().astimezone().tzinfo or timezone.utc
 
 
 def format_local_iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(local_tz()).isoformat(timespec="seconds")
+
+
+def _parse_cron_field(
+    raw: str,
+    min_val: int,
+    max_val: int,
+    *,
+    names: dict[str, int] | None = None,
+    allow_seven_as_zero: bool = False,
+) -> tuple[frozenset[int], bool]:
+    token = raw.strip().lower()
+    if not token:
+        raise ValueError("Empty cron field")
+    is_wildcard = token == "*"
+    out: set[int] = set()
+
+    def _parse_num(s: str) -> int:
+        s = s.strip().lower()
+        if names and s in names:
+            return names[s]
+        val = int(s)
+        if allow_seven_as_zero and val == 7:
+            return 0
+        if val < min_val or val > max_val:
+            raise ValueError(f"Cron value {val} out of range [{min_val}, {max_val}]")
+        return val
+
+    for part in token.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError(f"Invalid empty list item in cron field {raw!r}")
+        step = 1
+        if "/" in part:
+            base, step_s = part.split("/", 1)
+            step = int(step_s)
+            if step < 1:
+                raise ValueError(f"Cron step must be >= 1 in {raw!r}")
+        else:
+            base = part
+        if base == "*":
+            start, end = min_val, max_val
+        elif "-" in base:
+            lo_s, hi_s = base.split("-", 1)
+            start = _parse_num(lo_s)
+            end = _parse_num(hi_s)
+            # Handle wrap-around Sunday as 7 in e.g. 5-7 or fri-sun
+            if allow_seven_as_zero and hi_s.strip().lower() in ("7", "sun") and start > 0:
+                out.update(range(start, 7, step))
+                if (7 - start) % step == 0:
+                    out.add(0)
+                continue
+            if start > end:
+                raise ValueError(f"Cron range start > end in {raw!r}")
+        else:
+            start = _parse_num(base)
+            end = max_val if "/" in part else start
+        for v in range(start, end + 1, step):
+            out.add(0 if (allow_seven_as_zero and v == 7) else v)
+
+    if not out:
+        raise ValueError(f"Cron field {raw!r} matched no values")
+    return frozenset(out), is_wildcard
+
+
+def parse_cron_expr(expr: str) -> tuple[str, frozenset[int], frozenset[int], frozenset[int], bool, frozenset[int], frozenset[int], bool]:
+    """Validate and parse a standard 5-field cron expression (min hr dom mon dow)."""
+    cleaned = " ".join(str(expr or "").strip().split())
+    if not cleaned:
+        raise ValueError("`cron_expr` must not be empty")
+    normalized = _CRON_ALIASES.get(cleaned.lower(), cleaned)
+    parts = normalized.split(" ")
+    if len(parts) != 5:
+        raise ValueError(
+            f"Invalid `cron_expr` ({expr!r}): expected 5 fields 'min hour dom month dow' (e.g. '0 8 * * *')"
+        )
+    try:
+        minutes, _ = _parse_cron_field(parts[0], 0, 59)
+        hours, _ = _parse_cron_field(parts[1], 0, 23)
+        doms, dom_wild = _parse_cron_field(parts[2], 1, 31)
+        months, _ = _parse_cron_field(parts[3], 1, 12, names=_MONTH_NAMES)
+        dows, dow_wild = _parse_cron_field(parts[4], 0, 6, names=_DOW_NAMES, allow_seven_as_zero=True)
+    except ValueError as exc:
+        raise ValueError(f"Invalid `cron_expr` ({expr!r}): {exc}") from exc
+    return normalized, minutes, hours, doms, dom_wild, months, dows, dow_wild
+
+
+def next_cron_run(expr: str, after_ts: float | None = None, tz=None) -> float:
+    """Compute the next local wall-clock timestamp matching a 5-field cron expression (DST-safe)."""
+    _, minutes, hours, doms, dom_wild, months, dows, dow_wild = parse_cron_expr(expr)
+    base_ts = time.time() if after_ts is None else float(after_ts)
+    tzinfo = tz or local_tz()
+    # Start at the next whole minute strictly after base_ts
+    base_dt = datetime.fromtimestamp(base_ts, tz=timezone.utc).astimezone(tzinfo)
+    cand = base_dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    max_year = cand.year + 4
+
+    def _day_matches(dt: datetime) -> bool:
+        # Python weekday(): Mon=0..Sun=6 -> Cron DOW: Sun=0, Mon=1..Sat=6
+        cron_dow = (dt.weekday() + 1) % 7
+        dom_ok = dt.day in doms
+        dow_ok = cron_dow in dows
+        if dom_wild and dow_wild:
+            return True
+        if dom_wild:
+            return dow_ok
+        if dow_wild:
+            return dom_ok
+        return dom_ok or dow_ok
+
+    while cand.year <= max_year:
+        if cand.month not in months:
+            if cand.month == 12:
+                cand = cand.replace(year=cand.year + 1, month=1, day=1, hour=0, minute=0)
+            else:
+                cand = cand.replace(month=cand.month + 1, day=1, hour=0, minute=0)
+            continue
+        if not _day_matches(cand):
+            cand = (cand + timedelta(days=1)).replace(hour=0, minute=0)
+            continue
+        if cand.hour not in hours:
+            next_hrs = [h for h in sorted(hours) if h > cand.hour]
+            if next_hrs:
+                cand = cand.replace(hour=next_hrs[0], minute=0)
+            else:
+                cand = (cand + timedelta(days=1)).replace(hour=0, minute=0)
+            continue
+        if cand.minute not in minutes:
+            next_mins = [m for m in sorted(minutes) if m > cand.minute]
+            if next_mins:
+                cand = cand.replace(minute=next_mins[0])
+            else:
+                cand = (cand + timedelta(hours=1)).replace(minute=0)
+            continue
+        # Re-anchor to tzinfo cleanly across DST transitions
+        resolved = datetime(
+            cand.year, cand.month, cand.day, cand.hour, cand.minute, 0, tzinfo=tzinfo
+        )
+        ts = resolved.timestamp()
+        if ts > base_ts:
+            return ts
+        cand = cand + timedelta(minutes=1)
+
+    raise ValueError(f"No upcoming run found within 4 years for cron_expr {expr!r}")
 
 
 def parse_schedule_time(
@@ -149,6 +334,7 @@ class WakeupScheduler:
         caller: str | None = None,
         delay_seconds: int | None = None,
         run_at: str | None = None,
+        cron_expr: str | None = None,
         label: str = "",
         repeat_interval_seconds: int | None = None,
         max_runs: int | None = None,
@@ -173,7 +359,22 @@ class WakeupScheduler:
             raise ValueError("`max_runs` must be at least 1")
 
         now = time.time()
-        target_ts = parse_schedule_time(delay_seconds=delay_seconds, run_at=run_at, now=now)
+        clean_cron = str(cron_expr).strip() if cron_expr is not None and str(cron_expr).strip() else None
+        has_delay = delay_seconds is not None
+        has_run_at = run_at is not None and str(run_at).strip() != ""
+        timing_count = int(clean_cron is not None) + int(has_delay) + int(has_run_at)
+        if timing_count != 1:
+            raise ValueError("Specify exactly one of `cron_expr`, `delay_seconds`, or `run_at`")
+
+        normalized_cron: str | None = None
+        if clean_cron is not None:
+            if repeat_interval_seconds is not None:
+                raise ValueError("`repeat_interval_seconds` cannot be combined with `cron_expr`")
+            normalized_cron = parse_cron_expr(clean_cron)[0]
+            target_ts = next_cron_run(normalized_cron, now)
+        else:
+            target_ts = parse_schedule_time(delay_seconds=delay_seconds, run_at=run_at, now=now)
+
         rec = ScheduledEventRecord(
             id=f"sched_{uuid.uuid4().hex[:8]}",
             session_id=session_id,
@@ -182,6 +383,7 @@ class WakeupScheduler:
             label=str(label or "").strip()[:120],
             prompt=clean_prompt[:8000],
             run_at=target_ts,
+            cron_expr=normalized_cron,
             repeat_interval_sec=int(repeat_interval_seconds) if repeat_interval_seconds is not None else None,
             max_runs=int(max_runs) if max_runs is not None else None,
             created_at=now,
@@ -189,7 +391,12 @@ class WakeupScheduler:
         )
         await self.store.create_scheduled_event(rec)
         summary_label = f" ({rec.label})" if rec.label else ""
-        repeat_note = f", repeats every {rec.repeat_interval_sec}s" if rec.repeat_interval_sec else ""
+        if rec.cron_expr:
+            repeat_note = f", cron `{rec.cron_expr}`"
+        elif rec.repeat_interval_sec:
+            repeat_note = f", repeats every {rec.repeat_interval_sec}s"
+        else:
+            repeat_note = ""
         item = await self.store.add_blackboard_item(
             BlackboardItem(
                 session_id=session_id,
@@ -333,7 +540,7 @@ class WakeupScheduler:
         else:
             timing = f"scheduled for {format_local_iso(scheduled_for)}"
         run_note = ""
-        if schedule.repeat_interval_sec:
+        if schedule.cron_expr or schedule.repeat_interval_sec:
             cap = f"/{schedule.max_runs}" if schedule.max_runs else ""
             next_info = (
                 f", next at {format_local_iso(schedule.run_at)}" if schedule.status == "PENDING" else ", final run"

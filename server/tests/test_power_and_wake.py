@@ -306,6 +306,21 @@ async def test_power_rest_endpoints_and_passive_poll_isolation(tmp_path: Path) -
             assert r4.status_code == 200
             assert "keep_awake" in r4.json()["blockers"]
             assert r4.json()["idle_seconds"] == 0
+            first_until = r4.json()["keep_awake_until"]
+            assert first_until is not None
+
+            # Additive +1hr clicks extend keep_awake_until cumulatively (capped at 24h)
+            r4b = await client.post(
+                "/api/v1/power/keep-awake", json={"duration_sec": 3600, "extend": True}
+            )
+            assert r4b.status_code == 200
+            assert r4b.json()["keep_awake_until"] == pytest.approx(first_until + 3600, abs=1.0)
+
+            r4c = await client.post(
+                "/api/v1/power/keep-awake", json={"duration_sec": 86400, "extend": True}
+            )
+            assert r4c.status_code == 200
+            assert r4c.json()["keep_awake_until"] <= clock.now() + 86400.0 + 0.01
 
             # Clear keep awake
             r5 = await client.post("/api/v1/power/keep-awake", json={"duration_sec": 0})

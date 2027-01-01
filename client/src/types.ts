@@ -93,14 +93,26 @@ export interface ScheduledEventRecord {
   prompt: string;
   run_at: number;
   run_at_local?: string;
+  cron_expr?: string | null;
   repeat_interval_sec?: number | null;
   max_runs?: number | null;
   run_count: number;
   status: 'PENDING' | 'FIRED' | 'CANCELLED' | 'FAILED';
   last_fired_at?: number | null;
+  last_fired_at_local?: string | null;
   last_error?: string | null;
   created_at: number;
   updated_at: number;
+}
+
+export interface CreateSchedulePayload {
+  label?: string;
+  prompt: string;
+  cron_expr?: string;
+  delay_seconds?: number;
+  run_at?: string;
+  repeat_interval_seconds?: number;
+  max_runs?: number;
 }
 
 export interface VisualizationMeta {

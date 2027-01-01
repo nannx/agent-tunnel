@@ -358,3 +358,153 @@ def test_schedule_validation_cancel_run_now_repeat_and_archive_cleanup(tmp_path:
         assert pending == []
         hist = client.get(f"/api/v1/sessions/{sid}/schedules?include_inactive=true").json()["schedules"]
         assert next(s for s in hist if s["id"] == s3["id"])["status"] == "CANCELLED"
+
+
+def test_cron_expr_dst_safe_and_zero_drift():
+    from zoneinfo import ZoneInfo
+    import pytest
+    from backend.scheduler import next_cron_run, parse_cron_expr
+
+    la = ZoneInfo("America/Los_Angeles")
+
+    # 1. Daily 08:00 across US Spring-Forward DST (2027-03-14 02:00 -> 03:00 PDT)
+    before_spring = datetime(2027, 3, 13, 8, 5, 0, tzinfo=la)  # Woke 5 min late on Mar 13
+    next_spring_ts = next_cron_run("0 8 * * *", after_ts=before_spring.timestamp(), tz=la)
+    next_spring_dt = datetime.fromtimestamp(next_spring_ts, tz=la)
+    assert (next_spring_dt.year, next_spring_dt.month, next_spring_dt.day, next_spring_dt.hour, next_spring_dt.minute) == (
+        2027, 3, 14, 8, 0
+    )
+    # 23h - 5m = 22h55m real elapsed seconds (stayed pinned at 08:00 PDT, zero drift!)
+    assert int(next_spring_ts - before_spring.timestamp()) == (23 * 3600 - 5 * 60)
+
+    # 2. Daily 08:00 across US Fall-Back DST (2027-11-07 02:00 -> 01:00 PST)
+    before_fall = datetime(2027, 11, 6, 8, 0, 0, tzinfo=la)
+    next_fall_ts = next_cron_run("0 8 * * *", after_ts=before_fall.timestamp(), tz=la)
+    next_fall_dt = datetime.fromtimestamp(next_fall_ts, tz=la)
+    assert (next_fall_dt.year, next_fall_dt.month, next_fall_dt.day, next_fall_dt.hour, next_fall_dt.minute) == (
+        2027, 11, 7, 8, 0
+    )
+    assert int(next_fall_ts - before_fall.timestamp()) == 25 * 3600
+
+    # 3. Weekdays (Mon-Fri) skips Saturday & Sunday
+    fri_after_8 = datetime(2027, 1, 1, 8, 1, 0, tzinfo=la)  # Friday Jan 1, 2027
+    next_wd_ts = next_cron_run("0 8 * * 1-5", after_ts=fri_after_8.timestamp(), tz=la)
+    next_wd_dt = datetime.fromtimestamp(next_wd_ts, tz=la)
+    assert (next_wd_dt.year, next_wd_dt.month, next_wd_dt.day, next_wd_dt.hour, next_wd_dt.minute) == (
+        2027, 1, 4, 8, 0  # Monday Jan 4, 2027
+    )
+
+    # 4. Alias & step parsing
+    assert parse_cron_expr("@weekdays")[0] == "0 8 * * 1-5"
+    step_base = datetime(2027, 1, 1, 8, 14, 30, tzinfo=la)
+    step_dt = datetime.fromtimestamp(next_cron_run("*/15 * * * *", after_ts=step_base.timestamp(), tz=la), tz=la)
+    assert (step_dt.hour, step_dt.minute) == (8, 15)
+
+    # 5. Invalid expressions rejected
+    for bad in ("", "0 8 *", "60 8 * * *", "0 25 * * *", "0 8 31 2 *"):
+        with pytest.raises(ValueError):
+            next_cron_run(bad, after_ts=fri_after_8.timestamp(), tz=la)
+
+
+def test_cron_schedule_via_rest_and_mcp(tmp_path: Path):
+    settings = Settings(
+        home_dir=tmp_path / "state",
+        require_tailscale_header=False,
+        dev_local_bypass=True,
+        llama_slot0_enabled=False,
+        ntfy_enabled=False,
+    )
+    app = create_app(settings)
+    drivers: list[RecordingFakeDriver] = []
+
+    def factory(session: SessionRecord, agent: AgentRecord, mcp_url: str, mcp_token: str):
+        drv = RecordingFakeDriver(
+            session_id=session.id,
+            agent_id=agent.id,
+            worktree_path=Path(agent.worktree_path),
+            mcp_url=mcp_url,
+            mcp_token=mcp_token,
+            on_event=app.state.hub._handle_driver_event,
+        )
+        drivers.append(drv)
+        return drv
+
+    app.state.hub._driver_factory = factory
+
+    with TestClient(app) as client:
+        sid = client.post(
+            "/api/v1/sessions",
+            json={"title": "Daily Cron", "mode": "scratch", "preset": "manual", "prompt": "Start"},
+        ).json()["session"]["id"]
+        tok = app.state.store.get_cached_mcp_token(sid)
+        assert tok
+
+        # Invalid combinations rejected
+        assert (
+            client.post(
+                f"/api/v1/sessions/{sid}/schedules",
+                json={"prompt": "x", "cron_expr": "0 8 * * *", "delay_seconds": 60},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                f"/api/v1/sessions/{sid}/schedules",
+                json={"prompt": "x", "cron_expr": "0 8 * * *", "repeat_interval_seconds": 86400},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                f"/api/v1/sessions/{sid}/schedules",
+                json={"prompt": "x", "cron_expr": "not a cron"},
+            ).status_code
+            == 400
+        )
+
+        # Valid REST cron schedule with max_runs=2
+        res = client.post(
+            f"/api/v1/sessions/{sid}/schedules",
+            json={
+                "label": "Morning 8am",
+                "prompt": "Run morning digest",
+                "cron_expr": "0 8 * * *",
+                "max_runs": 2,
+            },
+        )
+        assert res.status_code == 200, res.text
+        sched = res.json()["schedule"]
+        assert sched["cron_expr"] == "0 8 * * *"
+        assert sched["status"] == "PENDING"
+        first_run_at = sched["run_at"]
+
+        # Run-now advances run_count=1 and moves run_at strictly forward to next 8am slot
+        r1 = client.post(f"/api/v1/sessions/{sid}/schedules/{sched['id']}/run-now")
+        assert r1.status_code == 200
+        s_after_1 = r1.json()["schedule"]
+        assert s_after_1["run_count"] == 1
+        assert s_after_1["status"] == "PENDING"
+        assert s_after_1["run_at"] > first_run_at
+
+        # Second run hits max_runs=2 -> FIRED
+        r2 = client.post(f"/api/v1/sessions/{sid}/schedules/{sched['id']}/run-now")
+        assert r2.status_code == 200
+        assert r2.json()["schedule"]["status"] == "FIRED"
+
+        # Valid MCP cron schedule
+        mcp_res = _mcp_call(
+            client,
+            sid,
+            tok,
+            "board_schedule_wakeup",
+            {
+                "caller": "agy",
+                "label": "Weekday standup",
+                "prompt": "Summarize PRs",
+                "cron_expr": "0 8 * * 1-5",
+            },
+        )
+        assert mcp_res["isError"] is False, mcp_res
+        mcp_sched = json.loads(mcp_res["content"][0]["text"])["schedule"]
+        assert mcp_sched["cron_expr"] == "0 8 * * 1-5"
+        assert mcp_sched["status"] == "PENDING"

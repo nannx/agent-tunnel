@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS scheduled_events (
     label TEXT NOT NULL DEFAULT '',
     prompt TEXT NOT NULL,
     run_at REAL NOT NULL,
+    cron_expr TEXT,
     repeat_interval_sec INTEGER,
     max_runs INTEGER,
     run_count INTEGER NOT NULL DEFAULT 0,
@@ -285,6 +286,11 @@ class EventStore:
             await self._conn.execute(
                 "ALTER TABLE sessions ADD COLUMN yolo_mode INTEGER NOT NULL DEFAULT 0"
             )
+        # Idempotent migration for scheduled_events.cron_expr
+        async with self._conn.execute("PRAGMA table_info(scheduled_events)") as cur:
+            sched_cols = {row["name"] for row in await cur.fetchall()}
+        if "cron_expr" not in sched_cols:
+            await self._conn.execute("ALTER TABLE scheduled_events ADD COLUMN cron_expr TEXT")
         # Drop retired legacy webpush_subscriptions table if present from older installs
         await self._conn.execute("DROP TABLE IF EXISTS webpush_subscriptions")
         await self._conn.commit()
@@ -1203,9 +1209,9 @@ class EventStore:
                 """
                 INSERT INTO scheduled_events (
                     id, session_id, target_agent_id, created_by, label, prompt,
-                    run_at, repeat_interval_sec, max_runs, run_count, status,
+                    run_at, cron_expr, repeat_interval_sec, max_runs, run_count, status,
                     last_fired_at, last_error, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.id,
@@ -1215,6 +1221,7 @@ class EventStore:
                     record.label,
                     record.prompt,
                     record.run_at,
+                    record.cron_expr,
                     record.repeat_interval_sec,
                     record.max_runs,
                     record.run_count,
@@ -1306,9 +1313,15 @@ class EventStore:
         self, row: aiosqlite.Row, now: float
     ) -> ScheduledEventRecord:
         new_count = int(row["run_count"]) + 1
+        cron_expr = row["cron_expr"] if "cron_expr" in row.keys() else None
         repeat_sec = row["repeat_interval_sec"]
         max_runs = row["max_runs"]
-        if repeat_sec is not None and int(repeat_sec) >= 1 and (max_runs is None or new_count < int(max_runs)):
+        if cron_expr and (max_runs is None or new_count < int(max_runs)):
+            from backend.scheduler import next_cron_run
+
+            next_run = next_cron_run(str(cron_expr), after_ts=max(now, float(row["run_at"])))
+            new_status = "PENDING"
+        elif repeat_sec is not None and int(repeat_sec) >= 1 and (max_runs is None or new_count < int(max_runs)):
             next_run = max(now + int(repeat_sec), float(row["run_at"]) + int(repeat_sec))
             new_status = "PENDING"
         else:
@@ -1406,6 +1419,7 @@ class EventStore:
             label=row["label"],
             prompt=row["prompt"],
             run_at=float(row["run_at"]),
+            cron_expr=row["cron_expr"] if "cron_expr" in row.keys() else None,
             repeat_interval_sec=row["repeat_interval_sec"],
             max_runs=row["max_runs"],
             run_count=int(row["run_count"]),

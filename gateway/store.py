@@ -167,16 +167,36 @@ class GatewayStore:
             return None
         return data.get("id") or (data.get("session") or {}).get("id") if isinstance(data.get("session"), dict) else data.get("id")
 
+    @staticmethod
+    def _session_updated_at_of(data: dict[str, Any], fallback: float) -> float:
+        if not isinstance(data, dict):
+            return fallback
+        raw = data.get("updated_at")
+        if raw is None and isinstance(data.get("session"), dict):
+            raw = data["session"].get("updated_at")
+        if raw is None:
+            raw = data.get("created_at")
+        if raw is None and isinstance(data.get("session"), dict):
+            raw = data["session"].get("created_at")
+        try:
+            if raw is not None:
+                return float(raw)
+        except (TypeError, ValueError):
+            pass
+        return fallback
+
     async def upsert_sessions_from_fleet(self, sessions: list[dict]) -> None:
+        base_ts = time.time()
         async with self._write_lock:
             await self.conn.execute("DELETE FROM mirror_sessions WHERE provisional = 0")
-            for data in sessions:
+            for idx, data in enumerate(sessions):
                 sid = self._session_id_of(data)
                 if not sid:
                     continue
+                updated_at = self._session_updated_at_of(data, base_ts - idx * 1e-6)
                 await self.conn.execute(
                     "INSERT OR REPLACE INTO mirror_sessions (id, data_json, provisional, updated_at) VALUES (?, ?, 0, ?)",
-                    (str(sid), _dumps(data), time.time()),
+                    (str(sid), _dumps(data), updated_at),
                 )
             await self.conn.commit()
 
@@ -184,18 +204,19 @@ class GatewayStore:
         sid = self._session_id_of(session_dict)
         if not sid:
             return
+        updated_at = self._session_updated_at_of(session_dict, time.time())
         async with self._write_lock:
             await self.conn.execute(
                 "INSERT OR REPLACE INTO mirror_sessions (id, data_json, provisional, updated_at) VALUES (?, ?, 1, ?)",
-                (str(sid), _dumps(session_dict), time.time()),
+                (str(sid), _dumps(session_dict), updated_at),
             )
             await self.conn.commit()
 
     async def clear_provisional_session(self, session_id: str) -> None:
         async with self._write_lock:
             await self.conn.execute(
-                "UPDATE mirror_sessions SET provisional = 0, updated_at = ? WHERE id = ?",
-                (time.time(), session_id),
+                "UPDATE mirror_sessions SET provisional = 0 WHERE id = ?",
+                (session_id,),
             )
             await self.conn.commit()
 

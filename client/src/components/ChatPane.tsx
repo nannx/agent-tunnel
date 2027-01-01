@@ -13,6 +13,11 @@ import { providerBadgeClass } from '../utils/providerMeta';
 import { MarkdownView } from './MarkdownView';
 import { selectActiveDecisionChips } from '../utils/decisionChips';
 import { partitionChatEntries } from '../utils/chatOrder';
+import {
+  formatScheduleCadence,
+  formatScheduleCountdown,
+  formatScheduleTime,
+} from '../utils/scheduleFormat';
 
 interface Props {
   session: SessionRecord;
@@ -26,6 +31,7 @@ interface Props {
   onResolveGate: (gateId: string, decision: GateDecision) => Promise<void>;
   onCancelSchedule: (scheduleId: string) => Promise<void>;
   onRunScheduleNow: (scheduleId: string) => Promise<void>;
+  onOpenSchedules: () => void;
   onInspectRaw: (fromSeq: number, toSeq: number) => void;
 }
 
@@ -181,21 +187,6 @@ function DiffBlockCard({ agentId, files }: { agentId: string; files: DiffFileEnt
   );
 }
 
-function fmtScheduleTime(ts: number): string {
-  try {
-    const d = new Date(ts * 1000);
-    const now = new Date();
-    const sameDay = d.toDateString() === now.toDateString();
-    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).toDateString();
-    const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    if (sameDay) return `Today ${timeStr}`;
-    if (d.toDateString() === tomorrow) return `Tomorrow ${timeStr}`;
-    return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ` ${timeStr}`;
-  } catch {
-    return '';
-  }
-}
-
 export function ChatPane({
   session,
   entries,
@@ -208,6 +199,7 @@ export function ChatPane({
   onResolveGate,
   onCancelSchedule,
   onRunScheduleNow,
+  onOpenSchedules,
   onInspectRaw,
 }: Props) {
   const agents = session.agents || [];
@@ -316,18 +308,25 @@ export function ChatPane({
               <span className="shrink-0">⏰</span>
               <span className="font-semibold shrink-0">
                 {pendingSchedules.length === 1
-                  ? 'Scheduled'
+                  ? formatScheduleCadence(pendingSchedules[0])
                   : `${pendingSchedules.length} scheduled`}
               </span>
               <span className="text-sky-100/90 truncate">
                 {pendingSchedules[0].label || pendingSchedules[0].prompt}
               </span>
               <span className="text-[11px] font-mono text-sky-300/80 shrink-0">
-                · {fmtScheduleTime(pendingSchedules[0].run_at)}
+                · {formatScheduleTime(pendingSchedules[0].run_at)} ({formatScheduleCountdown(pendingSchedules[0].run_at)})
               </span>
               <span className="text-[10px] text-sky-400 shrink-0">
                 {schedulesExpanded ? '▴' : '▾'}
               </span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenSchedules}
+              className="px-2 py-0.5 rounded-lg bg-sky-600/20 border border-sky-500/40 hover:bg-sky-600/40 text-[11px] font-semibold text-sky-100 shrink-0"
+            >
+              + Manage
             </button>
           </div>
           {schedulesExpanded && (
@@ -342,12 +341,14 @@ export function ChatPane({
                       <span className="font-semibold text-sky-100">
                         {s.label || 'Wakeup'}
                       </span>
+                      <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 font-mono text-[10px] text-sky-200">
+                        {formatScheduleCadence(s)}
+                      </span>
                       <span className="font-mono text-[10px] text-sky-300">
                         → @{s.target_agent_id}
                       </span>
                       <span className="text-[11px] text-slate-400">
-                        {fmtScheduleTime(s.run_at)}
-                        {s.repeat_interval_sec ? ` · every ${s.repeat_interval_sec}s` : ''}
+                        {formatScheduleTime(s.run_at)} · {formatScheduleCountdown(s.run_at)}
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-300 line-clamp-2 break-words">
@@ -673,21 +674,31 @@ export function ChatPane({
               </button>
             ))}
           </div>
-          <label
-            className={`flex items-center gap-1.5 shrink-0 cursor-pointer text-[11px] px-2 py-1 rounded-lg border ${
-              hardInterrupt
-                ? 'border-rose-500/50 bg-rose-950/40 text-rose-200'
-                : 'border-transparent text-slate-400'
-            }`}
-          >
-            <input
-              type="checkbox"
-              checked={hardInterrupt}
-              onChange={(e) => setHardInterrupt(e.target.checked)}
-              className="accent-rose-500"
-            />
-            <span>Interrupt</span>
-          </label>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenSchedules}
+              title="Schedule recurring or timed wakeup for this session"
+              className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 hover:border-sky-500/50 text-[11px] text-sky-200"
+            >
+              ⏰{pendingSchedules.length > 0 ? ` ${pendingSchedules.length}` : ''}
+            </button>
+            <label
+              className={`flex items-center gap-1.5 shrink-0 cursor-pointer text-[11px] px-2 py-1 rounded-lg border ${
+                hardInterrupt
+                  ? 'border-rose-500/50 bg-rose-950/40 text-rose-200'
+                  : 'border-transparent text-slate-400'
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={hardInterrupt}
+                onChange={(e) => setHardInterrupt(e.target.checked)}
+                className="accent-rose-500"
+              />
+              <span>Interrupt</span>
+            </label>
+          </div>
         </div>
 
         <div className="flex items-end gap-2">

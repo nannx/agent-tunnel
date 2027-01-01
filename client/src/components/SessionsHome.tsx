@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type {
   ApprovalGateRecord,
+  CreateSchedulePayload,
   DesktopWakeState,
   GateDecision,
   GatewayStatus,
@@ -15,6 +16,13 @@ import { AttentionQueue } from './AttentionQueue';
 import { ProviderQuotaDashboard } from './ProviderQuotaDashboard';
 import { WorkerStatusControls } from './WorkerStatusControls';
 import { localAgentMeta } from '../utils/providerMeta';
+import { sortSessionsMostRecentFirst } from '../utils/sessionOrder';
+import {
+  buildCronFromPreset,
+  formatScheduleCadence,
+  formatScheduleCountdown,
+  formatScheduleTime,
+} from '../utils/scheduleFormat';
 
 interface Props {
   sessions: SessionRecord[];
@@ -36,13 +44,16 @@ interface Props {
     preset: WorkflowPreset;
     yolo_mode: boolean;
     prompt: string;
+    initial_schedule?: CreateSchedulePayload;
   }) => Promise<void>;
   onResolveGate: (gateId: string, decision: GateDecision) => Promise<void>;
+  onRunScheduleNow: (sessionId: string, scheduleId: string) => Promise<void>;
+  onCancelSchedule: (sessionId: string, scheduleId: string) => Promise<void>;
   onArchiveSession: (sessionId: string) => Promise<void>;
   onDeleteSession: (sessionId: string) => Promise<void>;
   onWakeDesktop?: () => Promise<void>;
   onSleepNow?: () => Promise<void>;
-  onKeepAwake?: (durationSec: number | null) => Promise<void>;
+  onKeepAwake?: (durationSec: number | null, extend?: boolean) => Promise<void>;
   gateway?: GatewayStatus | null;
   onToggleWakeOnAppOpen?: (enabled: boolean) => Promise<void>;
 }
@@ -71,6 +82,8 @@ export function SessionsHome({
   onOpenSession,
   onCreateSession,
   onResolveGate,
+  onRunScheduleNow,
+  onCancelSchedule,
   onArchiveSession,
   onDeleteSession,
   onWakeDesktop,
@@ -81,6 +94,7 @@ export function SessionsHome({
 }: Props) {
   const [showNew, setShowNew] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [schedulesOpen, setSchedulesOpen] = useState(true);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const [mode, setMode] = useState<'repo' | 'scratch'>('scratch');
@@ -88,24 +102,35 @@ export function SessionsHome({
   const [preset, setPreset] = useState<WorkflowPreset>('manual');
   const [yoloMode, setYoloMode] = useState(false);
   const [prompt, setPrompt] = useState('');
+  const [enableSchedule, setEnableSchedule] = useState(false);
+  const [schedCadence, setSchedCadence] = useState<'daily' | 'weekdays' | 'hourly' | 'custom'>('daily');
+  const [schedTime, setSchedTime] = useState('08:00');
+  const [schedCustomCron, setSchedCustomCron] = useState('0 8 * * *');
+  const [schedPromptOverride, setSchedPromptOverride] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   // Preset labels follow the server-advertised local model (from [llm].model),
   // not a hard-coded qwen4/glimmer string.
   const localAgent = localAgentMeta(providers);
 
-  const activeSessions = sessions.filter((s) => s.state !== 'ARCHIVED');
-  const archivedSessions = sessions.filter((s) => s.state === 'ARCHIVED');
+  const orderedSessions = sortSessionsMostRecentFirst(sessions);
+  const activeSessions = orderedSessions.filter((s) => s.state !== 'ARCHIVED');
+  const archivedSessions = orderedSessions.filter((s) => s.state === 'ARCHIVED');
+  const sessionTitleById = new Map<string, string>(sessions.map((s) => [s.id, s.title]));
 
   const gatesBySession = new Map<string, number>();
   for (const g of pendingGates) {
     gatesBySession.set(g.session_id, (gatesBySession.get(g.session_id) || 0) + 1);
   }
-  const schedulesBySession = new Map<string, number>();
-  for (const sc of pendingSchedules) {
-    if (sc.status === 'PENDING') {
-      schedulesBySession.set(sc.session_id, (schedulesBySession.get(sc.session_id) || 0) + 1);
-    }
+  const activeSchedules = pendingSchedules
+    .filter((sc) => sc.status === 'PENDING')
+    .slice()
+    .sort((a, b) => a.run_at - b.run_at);
+  const schedulesBySession = new Map<string, ScheduledEventRecord[]>();
+  for (const sc of activeSchedules) {
+    const list = schedulesBySession.get(sc.session_id) || [];
+    list.push(sc);
+    schedulesBySession.set(sc.session_id, list);
   }
 
   const submit = async (e: React.FormEvent) => {
@@ -113,15 +138,32 @@ export function SessionsHome({
     if (!prompt.trim()) return;
     setSubmitting(true);
     try {
+      let initial_schedule: CreateSchedulePayload | undefined;
+      if (enableSchedule) {
+        const cronExpr =
+          schedCadence === 'custom'
+            ? schedCustomCron.trim()
+            : buildCronFromPreset(schedCadence, schedTime);
+        if (cronExpr) {
+          initial_schedule = {
+            cron_expr: cronExpr,
+            label: formatScheduleCadence({ cron_expr: cronExpr }),
+            prompt: schedPromptOverride.trim() || prompt.trim(),
+          };
+        }
+      }
       await onCreateSession({
         mode,
         repo_path: mode === 'repo' ? repoPath.trim() : undefined,
         preset,
         yolo_mode: yoloMode,
         prompt: prompt.trim(),
+        initial_schedule,
       });
       setPrompt('');
       setYoloMode(false);
+      setEnableSchedule(false);
+      setSchedPromptOverride('');
       setShowNew(false);
     } finally {
       setSubmitting(false);
@@ -131,7 +173,7 @@ export function SessionsHome({
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <header className="sticky top-0 z-20 bg-slate-950/90 backdrop-blur border-b border-slate-800 px-4 py-3">
-        <div className="max-w-4xl mx-auto flex items-center justify-between gap-2">
+        <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <span
               className={`w-2.5 h-2.5 rounded-full ${
@@ -140,7 +182,7 @@ export function SessionsHome({
             />
             <span className="text-base font-bold tracking-tight">agent-tunnel</span>
           </div>
-          <div className="flex items-center gap-2 text-xs font-mono text-slate-400">
+          <div className="flex flex-wrap items-center justify-end gap-2 text-xs font-mono text-slate-400">
             {localGpu && (localGpu.active.length > 0 || localGpu.queued.length > 0) && (
               <span className="px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-300 border border-violet-500/35">
                 GPU: @{localGpu.active[0]?.agent_id || 'busy'}
@@ -267,6 +309,78 @@ export function SessionsHome({
               </span>
             </label>
 
+            <div
+              className={`rounded-xl border px-3 py-2.5 space-y-2.5 transition ${
+                enableSchedule
+                  ? 'border-sky-500/60 bg-sky-950/20'
+                  : 'border-slate-800 bg-slate-950/70 hover:border-slate-700'
+              }`}
+            >
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableSchedule}
+                  onChange={(e) => setEnableSchedule(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 accent-sky-500 shrink-0"
+                />
+                <span className="min-w-0 space-y-0.5">
+                  <span className="block text-xs font-semibold text-slate-100">
+                    ⏰ Schedule recurring wakeup (cron)
+                  </span>
+                  <span className="block text-[11px] text-slate-400 leading-snug">
+                    Automatically wake Desktop (RTC + Pi WoL) and re-run this session on a DST-safe schedule.
+                  </span>
+                </span>
+              </label>
+              {enableSchedule && (
+                <div className="space-y-2 pt-1 border-t border-sky-500/20">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={schedCadence}
+                      onChange={(e) =>
+                        setSchedCadence(e.target.value as 'daily' | 'weekdays' | 'hourly' | 'custom')
+                      }
+                      className="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100"
+                    >
+                      <option value="daily">Daily</option>
+                      <option value="weekdays">Weekdays (Mon–Fri)</option>
+                      <option value="hourly">Hourly</option>
+                      <option value="custom">Custom Cron</option>
+                    </select>
+                    {(schedCadence === 'daily' || schedCadence === 'weekdays') && (
+                      <input
+                        type="time"
+                        value={schedTime}
+                        onChange={(e) => setSchedTime(e.target.value)}
+                        className="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                      />
+                    )}
+                    {schedCadence === 'custom' && (
+                      <input
+                        type="text"
+                        value={schedCustomCron}
+                        onChange={(e) => setSchedCustomCron(e.target.value)}
+                        placeholder="0 8 * * *"
+                        className="flex-1 min-w-[120px] rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                      />
+                    )}
+                    <span className="text-[11px] font-mono text-sky-300/80">
+                      {schedCadence === 'custom'
+                        ? schedCustomCron
+                        : buildCronFromPreset(schedCadence, schedTime)}
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    value={schedPromptOverride}
+                    onChange={(e) => setSchedPromptOverride(e.target.value)}
+                    placeholder="Optional recurring wakeup prompt (defaults to session prompt above)"
+                    className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+                  />
+                </div>
+              )}
+            </div>
+
             <button
               type="submit"
               disabled={submitting}
@@ -278,6 +392,85 @@ export function SessionsHome({
         )}
 
         <ProviderQuotaDashboard connected={connected} />
+
+        {activeSchedules.length > 0 && (
+          <section className="rounded-2xl border border-sky-500/30 bg-sky-950/15 p-3.5 space-y-2.5">
+            <button
+              type="button"
+              onClick={() => setSchedulesOpen((v) => !v)}
+              className="w-full flex items-center justify-between gap-2 text-left"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-xs font-semibold uppercase tracking-wide text-sky-200">
+                  ⏰ Upcoming Schedules ({activeSchedules.length})
+                </span>
+                <span className="text-[11px] font-mono text-sky-300/80 truncate">
+                  Next: {formatScheduleTime(activeSchedules[0].run_at)} (
+                  {formatScheduleCountdown(activeSchedules[0].run_at)})
+                </span>
+              </div>
+              <span className="text-xs text-sky-300 shrink-0">{schedulesOpen ? '▴' : '▾'}</span>
+            </button>
+
+            {schedulesOpen && (
+              <div className="space-y-2">
+                {activeSchedules.map((sc) => (
+                  <div
+                    key={sc.id}
+                    className="rounded-xl border border-sky-500/20 bg-slate-950/75 px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenSession(sc.session_id)}
+                      className="flex-1 min-w-0 text-left space-y-1"
+                    >
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-semibold text-sky-100">
+                          {sc.label || 'Scheduled Wakeup'}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-[10px] font-mono text-sky-200">
+                          {formatScheduleCadence(sc)}
+                        </span>
+                        <span className="text-[11px] text-slate-400">
+                          {formatScheduleTime(sc.run_at)} · {formatScheduleCountdown(sc.run_at)}
+                        </span>
+                        {sc.run_count > 0 && (
+                          <span className="text-[10px] font-mono text-slate-500">
+                            #{sc.run_count}
+                            {sc.max_runs ? `/${sc.max_runs}` : ''}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        <span className="text-slate-300 font-medium">
+                          {sessionTitleById.get(sc.session_id) || sc.session_id}
+                        </span>
+                        <span className="mx-1.5 text-slate-600">·</span>
+                        <span>{sc.prompt}</span>
+                      </div>
+                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void onRunScheduleNow(sc.session_id, sc.id)}
+                        className="px-2.5 py-1 rounded-lg bg-sky-600/25 border border-sky-500/40 hover:bg-sky-600/45 text-[11px] font-semibold text-sky-100"
+                      >
+                        Run
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onCancelSchedule(sc.session_id, sc.id)}
+                        className="px-2.5 py-1 rounded-lg bg-rose-950/40 border border-rose-500/40 hover:bg-rose-600/40 text-[11px] text-rose-200"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
 
         <section className="space-y-3">
           <div className="flex items-center justify-between">
@@ -307,7 +500,8 @@ export function SessionsHome({
           <div className="space-y-2.5">
             {activeSessions.map((s) => {
               const gateCount = gatesBySession.get(s.id) || 0;
-              const schedCount = schedulesBySession.get(s.id) || 0;
+              const sessionScheds = schedulesBySession.get(s.id) || [];
+              const nextSched = sessionScheds[0];
               const isConfirming = confirmDeleteId === s.id;
               return (
                 <div
@@ -345,9 +539,16 @@ export function SessionsHome({
                           ⚠ {gateCount} approval
                         </span>
                       )}
-                      {schedCount > 0 && (
-                        <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-500/40 text-[10px] font-semibold">
-                          ⏰ {schedCount} scheduled
+                      {nextSched && (
+                        <span
+                          title={`Next run: ${formatScheduleTime(nextSched.run_at)} (${formatScheduleCountdown(nextSched.run_at)})`}
+                          className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-500/40 text-[10px] font-semibold"
+                        >
+                          ⏰{' '}
+                          {nextSched.cron_expr || nextSched.repeat_interval_sec
+                            ? formatScheduleCadence(nextSched)
+                            : formatScheduleTime(nextSched.run_at)}
+                          {sessionScheds.length > 1 ? ` +${sessionScheds.length - 1}` : ''}
                         </span>
                       )}
                     </div>

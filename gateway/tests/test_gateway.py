@@ -511,3 +511,37 @@ def test_power_status_lazy_wake_and_strips_tokens(tmp_path: Path) -> None:
         assert r_fleet.status_code == 200
         assert r_fleet.json()["power"]["wake_service_token"] is None
         assert wol == []
+
+
+@pytest.mark.asyncio
+async def test_mirror_sessions_preserve_most_recent_to_most_stale_order(tmp_path: Path) -> None:
+    from gateway.store import GatewayStore
+
+    cfg = make_config(tmp_path, upstream_url="http://fake.local")
+    store = GatewayStore(cfg)
+    await store.open()
+    try:
+        # Desktop sends sessions ordered most-recent -> most-stale
+        await store.upsert_sessions_from_fleet(
+            [
+                {"id": "sess_newest", "title": "Newest", "state": "ACTIVE", "updated_at": 1700000900.0},
+                {"id": "sess_middle", "title": "Middle", "state": "ACTIVE", "updated_at": 1700000500.0},
+                {"id": "sess_oldest", "title": "Oldest", "state": "ACTIVE", "updated_at": 1700000100.0},
+            ]
+        )
+        listed = await store.list_mirror_sessions()
+        assert [s["id"] for s in listed] == ["sess_newest", "sess_middle", "sess_oldest"]
+
+        # A newer provisional session floats to the top; an older one slots into recency order
+        await store.upsert_provisional_session(
+            {"id": "sess_prov", "title": "Provisional", "state": "QUEUED", "provisional": True, "updated_at": 1700001200.0}
+        )
+        listed_with_prov = await store.list_mirror_sessions()
+        assert [s["id"] for s in listed_with_prov] == [
+            "sess_prov",
+            "sess_newest",
+            "sess_middle",
+            "sess_oldest",
+        ]
+    finally:
+        await store.close()

@@ -159,8 +159,15 @@ def build_sessions_router(ctx: GatewayContext) -> APIRouter:
         return {"files": []}
 
     @router.get("/api/v1/sessions/{session_id}/schedules")
-    async def session_schedules(session_id: str, _u: str = Depends(ctx.verify_client_user)) -> dict[str, Any]:
-        up = await ctx.try_upstream_get(f"/api/v1/sessions/{session_id}/schedules", timeout=5.0)
+    async def session_schedules(
+        session_id: str,
+        include_inactive: bool = Query(default=False),
+        _u: str = Depends(ctx.verify_client_user),
+    ) -> dict[str, Any]:
+        qs = "include_inactive=true" if include_inactive else ""
+        up = await ctx.try_upstream_get(
+            f"/api/v1/sessions/{session_id}/schedules", query_string=qs, timeout=5.0
+        )
         if up is not None and up.status_code == 200:
             return up.json()
         _gates, schedules = await ctx.cached_session_collections(session_id)

@@ -2,11 +2,13 @@ import { useCallback, useEffect, useState } from 'react';
 import type {
   ApprovalGateRecord,
   ChatEntry,
+  CreateSchedulePayload,
   DecisionChipsState,
   GateDecision,
   GatewayStatus,
   LandMode,
   LocalGpuSnapshot,
+  PowerStatusSnapshot,
   ProviderDescriptor,
   ProviderType,
   ScheduledEventRecord,
@@ -15,6 +17,7 @@ import type {
 } from '../types';
 import { DEFAULT_PROVIDERS, defaultAgentOption, providerPillClass } from '../utils/providerMeta';
 import { ChatPane } from './ChatPane';
+import { ScheduleModal } from './ScheduleModal';
 import { VisualizePane } from './VisualizePane';
 import { WorkerStatusControls } from './WorkerStatusControls';
 
@@ -24,6 +27,7 @@ interface Props {
   localGpu?: LocalGpuSnapshot;
   providers?: ProviderDescriptor[];
   sleepInhibited?: boolean;
+  power?: PowerStatusSnapshot;
   entries: ChatEntry[];
   pendingGates: ApprovalGateRecord[];
   pendingSchedules: ScheduledEventRecord[];
@@ -34,6 +38,7 @@ interface Props {
   onBack: () => void;
   onSend: (target: string, text: string, hardInterrupt: boolean) => Promise<void>;
   onResolveGate: (gateId: string, decision: GateDecision) => Promise<void>;
+  onCreateSchedule: (payload: CreateSchedulePayload) => Promise<boolean>;
   onCancelSchedule: (scheduleId: string) => Promise<void>;
   onRunScheduleNow: (scheduleId: string) => Promise<void>;
   onToggleYoloMode: (enabled: boolean) => Promise<void>;
@@ -60,6 +65,7 @@ export function SessionWorkspace({
   localGpu,
   providers,
   sleepInhibited,
+  power,
   entries,
   pendingGates,
   pendingSchedules,
@@ -70,6 +76,7 @@ export function SessionWorkspace({
   onBack,
   onSend,
   onResolveGate,
+  onCreateSchedule,
   onCancelSchedule,
   onRunScheduleNow,
   onToggleYoloMode,
@@ -84,6 +91,7 @@ export function SessionWorkspace({
 }: Props) {
   const [mobileTab, setMobileTab] = useState<'chat' | 'visualize'>('chat');
   const [showActions, setShowActions] = useState(false);
+  const [showSchedules, setShowSchedules] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -196,6 +204,7 @@ export function SessionWorkspace({
             variant="compact"
             connected={connected}
             gateway={gateway}
+            power={power}
             sleepInhibited={sleepInhibited}
             onWakeDesktop={onWakeDesktop}
           />
@@ -316,6 +325,19 @@ export function SessionWorkspace({
               <button
                 type="button"
                 onClick={() => {
+                  setShowActions(false);
+                  setShowSchedules(true);
+                }}
+                className="w-full min-h-[36px] rounded-xl bg-sky-950/40 border border-sky-500/40 hover:border-sky-400 text-xs font-semibold text-sky-100 flex items-center justify-center gap-1.5"
+              >
+                <span>⏰</span>
+                <span>
+                  Schedules &amp; Cron{pendingSchedules.length > 0 ? ` (${pendingSchedules.length})` : ''}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   onInspectRaw(1, 999999);
                   setShowActions(false);
                 }}
@@ -424,6 +446,7 @@ export function SessionWorkspace({
             onResolveGate={onResolveGate}
             onCancelSchedule={onCancelSchedule}
             onRunScheduleNow={onRunScheduleNow}
+            onOpenSchedules={() => setShowSchedules(true)}
             onInspectRaw={onInspectRaw}
           />
         </section>
@@ -442,6 +465,28 @@ export function SessionWorkspace({
           />
         </section>
       </div>
+
+      {showSchedules && (
+        <ScheduleModal
+          sessionId={session.id}
+          sessionTitle={session.title}
+          pendingSchedules={pendingSchedules}
+          onClose={() => setShowSchedules(false)}
+          onCreateSchedule={async (payload) => {
+            const ok = await onCreateSchedule(payload);
+            if (ok) showToast('Scheduled wakeup saved');
+            return ok;
+          }}
+          onRunScheduleNow={async (sid) => {
+            await onRunScheduleNow(sid);
+            showToast('Triggered scheduled wakeup');
+          }}
+          onCancelSchedule={async (sid) => {
+            await onCancelSchedule(sid);
+            showToast('Cancelled scheduled wakeup');
+          }}
+        />
+      )}
 
       {/* Action Confirmation Toast */}
       {toast && (

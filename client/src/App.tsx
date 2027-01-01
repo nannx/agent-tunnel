@@ -4,7 +4,13 @@ import { SessionsHome } from './components/SessionsHome';
 import { SessionWorkspace } from './components/SessionWorkspace';
 import { WakingBanner } from './components/WorkerStatusControls';
 import { useEventStream } from './sync/useEventStream';
-import type { GateDecision, LandMode, ProviderType, WorkflowPreset } from './types';
+import type {
+  CreateSchedulePayload,
+  GateDecision,
+  LandMode,
+  ProviderType,
+  WorkflowPreset,
+} from './types';
 import { executeApiAction, makeIdempotencyKey, type ApiActionOptions } from './utils/apiAction';
 
 function readRouteSessionId(): string | null {
@@ -97,6 +103,20 @@ export function App() {
     await refreshFleet();
   };
 
+  const handleCreateSchedule = async (
+    sessionId: string,
+    payload: CreateSchedulePayload
+  ): Promise<boolean> => {
+    const res = await apiAction(`/api/v1/sessions/${sessionId}/schedules`, {
+      body: payload,
+      reason: 'create_schedule',
+      errorFallback: 'Failed to save scheduled wakeup',
+      networkErrorMessage: 'Network error saving scheduled wakeup',
+    });
+    if (res.ok) await refreshFleet();
+    return res.ok;
+  };
+
   const handleCreateSession = async (payload: {
     title?: string;
     mode: 'repo' | 'scratch';
@@ -104,16 +124,27 @@ export function App() {
     preset: WorkflowPreset;
     yolo_mode: boolean;
     prompt: string;
+    initial_schedule?: CreateSchedulePayload;
   }) => {
+    const { initial_schedule, ...sessionBody } = payload;
     const res = await apiAction<{ session: { id: string } }>('/api/v1/sessions', {
-      body: payload,
+      body: sessionBody,
       reason: 'create_session',
       errorFallback: 'Failed to launch session',
       networkErrorMessage: 'Network error launching session — check Tailscale connection',
     });
     if (!res.ok || !res.data?.session?.id) return;
+    const newSessionId = res.data.session.id;
+    if (initial_schedule) {
+      await apiAction(`/api/v1/sessions/${newSessionId}/schedules`, {
+        body: initial_schedule,
+        reason: 'create_schedule',
+        errorFallback: 'Session created, but failed to register schedule',
+        networkErrorMessage: 'Network error registering schedule',
+      });
+    }
     await refreshFleet();
-    navigateToSession(res.data.session.id);
+    navigateToSession(newSessionId);
   };
 
   const handleSteer = async (target: string, text: string, hardInterrupt: boolean) => {
@@ -157,9 +188,9 @@ export function App() {
     if (res.ok) await refreshFleet();
   };
 
-  const handleKeepAwake = async (durationSec: number | null) => {
+  const handleKeepAwake = async (durationSec: number | null, extend = false) => {
     const res = await apiAction('/api/v1/power/keep-awake', {
-      body: { duration_sec: durationSec },
+      body: { duration_sec: durationSec, extend },
       reason: 'keep_awake',
       errorFallback: 'Failed to update Keep Awake',
       networkErrorMessage: 'Network error updating Keep Awake',
@@ -238,9 +269,8 @@ export function App() {
     await refreshFleet();
   };
 
-  const handleCancelSchedule = async (scheduleId: string) => {
-    if (!routeSessionId) return;
-    await apiAction(`/api/v1/sessions/${routeSessionId}/schedules/${scheduleId}`, {
+  const handleCancelSchedule = async (sessionId: string, scheduleId: string) => {
+    await apiAction(`/api/v1/sessions/${sessionId}/schedules/${scheduleId}`, {
       method: 'DELETE',
       reason: 'cancel_schedule',
       errorFallback: 'Failed to cancel scheduled wakeup',
@@ -249,9 +279,8 @@ export function App() {
     await refreshFleet();
   };
 
-  const handleRunScheduleNow = async (scheduleId: string) => {
-    if (!routeSessionId) return;
-    await apiAction(`/api/v1/sessions/${routeSessionId}/schedules/${scheduleId}/run-now`, {
+  const handleRunScheduleNow = async (sessionId: string, scheduleId: string) => {
+    await apiAction(`/api/v1/sessions/${sessionId}/schedules/${scheduleId}/run-now`, {
       reason: 'run_schedule_now',
       errorFallback: 'Failed to trigger scheduled wakeup',
       networkErrorMessage: 'Network error triggering scheduled wakeup',
@@ -294,6 +323,7 @@ export function App() {
           localGpu={fleet?.local_gpu}
           providers={fleet?.providers}
           sleepInhibited={fleet?.sleep_inhibited}
+          power={fleet?.power}
           entries={chatBySession[activeSession.id] || []}
           pendingGates={sessionGates}
           pendingSchedules={sessionSchedules}
@@ -304,8 +334,9 @@ export function App() {
           onBack={() => navigateToSession(null)}
           onSend={handleSteer}
           onResolveGate={handleResolveGate}
-          onCancelSchedule={handleCancelSchedule}
-          onRunScheduleNow={handleRunScheduleNow}
+          onCreateSchedule={(p) => handleCreateSchedule(activeSession.id, p)}
+          onCancelSchedule={(sid) => handleCancelSchedule(activeSession.id, sid)}
+          onRunScheduleNow={(sid) => handleRunScheduleNow(activeSession.id, sid)}
           onToggleYoloMode={handleToggleYoloMode}
           onAddAgent={handleAddAgent}
           onLandSession={handleLandSession}
@@ -356,6 +387,8 @@ export function App() {
         onOpenSession={(sid) => navigateToSession(sid)}
         onCreateSession={handleCreateSession}
         onResolveGate={handleResolveGate}
+        onRunScheduleNow={handleRunScheduleNow}
+        onCancelSchedule={handleCancelSchedule}
         onArchiveSession={handleArchiveSession}
         onDeleteSession={handleDeleteSession}
         onWakeDesktop={handleWakeDesktop}
