@@ -75,6 +75,7 @@ def create_app(
         upstream_base_url=cfg.llama_server_url,
         upstream_api_key=cfg.llama_api_key,
         worker_slot_id=cfg.llama_worker_slot_id,
+        worker_reasoning_effort=cfg.llama_worker_reasoning_effort,
         slot_isolation=cfg.llama_slot_isolation,
         http_client=worker_relay_http_client,
     )

@@ -87,7 +87,11 @@ class LlamaSlot0Client:
         if self.settings.llama_slot_isolation:
             payload["id_slot"] = 0
             payload["cache_prompt"] = True
-            payload["reasoning_effort"] = self.settings.llama_slot0_reasoning_effort
+            effort = (self.settings.llama_slot0_reasoning_effort or "low").strip().lower()
+            # Qwen 4 llama.cpp chat template supports low|high|xhigh and rejects medium (HTTP 400)
+            if effort == "medium":
+                effort = "high"
+            payload["reasoning_effort"] = effort
 
         assert self.settings.llama_server_url is not None
         url = f"{self.settings.llama_server_url.rstrip('/')}/chat/completions"
@@ -111,19 +115,25 @@ class LlamaSlot0Client:
         prompt = (
             f"Assess risk for this pending {gate.kind} approval request from agent @{gate.agent_id}.\n"
             f"Deterministic target JSON:\n{json.dumps(gate.target, indent=2)}\n"
-            "Explain the concrete impact in 1 concise mobile-friendly sentence."
+            "Explain the concrete impact in 1 concise mobile-friendly sentence (under 180 characters, "
+            "ending cleanly with a period)."
         )
-        return await self.complete_structured(Slot0GateRiskSchema, prompt, max_tokens=2048)
+        return await self.complete_structured(Slot0GateRiskSchema, prompt, max_tokens=1024)
 
     async def extract_decision_chips(
         self, agent_id: str, message_text: str
     ) -> Slot0DecisionSchema | None:
+        if len(message_text) > 4000:
+            excerpt = f"{message_text[:500].rstrip()}\n...\n{message_text[-3500:].lstrip()}"
+        else:
+            excerpt = message_text
         prompt = (
             f"Agent @{agent_id} wrote the following message containing a question or options.\n"
-            "Extract a concise 1-sentence question summary and 1 to 4 tappable quick-reply chip labels:\n\n"
-            f"{message_text[:6000]}"
+            "Extract a concise 1-sentence question summary and 1 to 4 tappable quick-reply chip labels "
+            "for the decision or question asked near the end:\n\n"
+            f"{excerpt}"
         )
-        return await self.complete_structured(Slot0DecisionSchema, prompt, max_tokens=2048)
+        return await self.complete_structured(Slot0DecisionSchema, prompt, max_tokens=1024)
 
     async def distill_long_doc(self, agent_id: str, markdown_text: str) -> Slot0LongDocSchema | None:
         prompt = (

@@ -113,7 +113,11 @@ def _load_central_toml_defaults() -> dict[str, Any]:
                 out["llama_slot_isolation"] = bool(llm["slot_isolation"])
             if "slot0_enabled" in llm:
                 out["llama_slot0_enabled"] = bool(llm["slot0_enabled"])
+            put("llama_slot0_reasoning_effort", llm.get("slot0_reasoning_effort"))
+            if "slot0_legacy_a2ui_hydrators" in llm:
+                out["llama_slot0_legacy_a2ui_hydrators"] = bool(llm["slot0_legacy_a2ui_hydrators"])
             put("llama_worker_slot_id", llm.get("worker_slot_id"))
+            put("llama_worker_reasoning_effort", llm.get("worker_reasoning_effort"))
         else:
             out["llama_server_url"] = ""
             out["llama_slot0_enabled"] = False
@@ -180,11 +184,13 @@ class Settings(BaseSettings):
     llama_model_name: str = "Qwen4-35B-A3B"
     llama_context_limit: int = 1048576
     llama_slot_isolation: bool = True
-    llama_slot0_reasoning_effort: str = "high"
+    llama_slot0_reasoning_effort: str = "low"
     llama_slot0_timeout_sec: float = 120.0
     llama_slot0_enabled: bool = True
+    llama_slot0_legacy_a2ui_hydrators: bool = False
     max_concurrent_local_agents: int = 1
     llama_worker_slot_id: int = 1
+    llama_worker_reasoning_effort: str = "xhigh"
     llama_worker_use_relay: bool = True
 
     # Self-hosted ntfy notifications

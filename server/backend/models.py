@@ -387,7 +387,7 @@ class Slot0RollupSchema(BaseModel):
 
 class Slot0GateRiskSchema(BaseModel):
     risk_level: Literal["LOW", "MEDIUM", "HIGH"]
-    explanation: str = Field(..., max_length=220)
+    explanation: str = Field(..., max_length=400)
 
 
 class Slot0DecisionOption(BaseModel):

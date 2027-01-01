@@ -67,14 +67,21 @@ def split_h2_sections(markdown_text: str) -> list[dict[str, str]]:
     return sections
 
 
+_FENCED_CODE_RE = re.compile(r"```.*?```|```.*$", re.DOTALL)
+_URL_RE = re.compile(r"https?://\S+")
+_DECISION_KW_RE = re.compile(
+    r"\b(?:which|would you|should we|should i|want me to|do you want|shall i|prefer|choose|option|proceed|or)\b",
+    re.IGNORECASE,
+)
+
+
 def looks_like_question(text: str) -> bool:
-    return "?" in text and (
-        len(text) > 30
-        and any(
-            kw in text.lower()
-            for kw in ("which", "would you", "should we", "prefer", "choose", "option", "or ")
-        )
-    )
+    """Detect whether an agent reply asks the user a decision/follow-up question near the end."""
+    tail = text[-1400:] if len(text) > 1400 else text
+    cleaned = _URL_RE.sub(" ", _FENCED_CODE_RE.sub(" ", tail)).strip()
+    if "?" not in cleaned or len(cleaned) <= 25:
+        return False
+    return bool(_DECISION_KW_RE.search(cleaned))
 
 
 class A2UIPresentationCompiler:
@@ -84,6 +91,10 @@ class A2UIPresentationCompiler:
         self.store = store
         self.slot0 = slot0
         self._bg_tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def _legacy_a2ui_hydrators_enabled(self) -> bool:
+        return bool(getattr(self.slot0.settings, "llama_slot0_legacy_a2ui_hydrators", False))
 
     def _spawn_bg(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -256,7 +267,8 @@ class A2UIPresentationCompiler:
             )
             if diffs:
                 await self._compile_diff_card(session, agent, diffs, raw_ev.seq_id)
-            self._spawn_bg(self._hydrate_session_rollup(session))
+            if self._legacy_a2ui_hydrators_enabled:
+                self._spawn_bg(self._hydrate_session_rollup(session))
             return
 
         if event.kind == "error":
@@ -417,9 +429,12 @@ class A2UIPresentationCompiler:
                     "agentId": agent.id,
                     "headers": headers,
                     "rows": rows,
+                    "semantic": {"chips": [], "questionSummary": None, "hydrated": False},
                     "rawRange": raw_range,
                 },
             )
+            if looks_like_question(text):
+                self._spawn_bg(self._hydrate_decision_chips(session.id, card_id, agent.id, text))
             return
 
         # 2. Long Plan / Design Doc (>150 words) -> TL;DR + Collapsible H2 Accordions
@@ -438,6 +453,8 @@ class A2UIPresentationCompiler:
                             "tldr": {"path": f"/cards/{card_id}/semantic/tldr"},
                             "openQuestions": {"path": f"/cards/{card_id}/semantic/openQuestions"},
                             "svgWidget": {"path": f"/cards/{card_id}/semantic/svgWidget"},
+                            "chips": {"path": f"/cards/{card_id}/semantic/chips"},
+                            "questionSummary": {"path": f"/cards/{card_id}/semantic/questionSummary"},
                             "sections": {"path": f"/cards/{card_id}/sections"},
                             "rawRange": {"path": f"/cards/{card_id}/rawRange"},
                         }
@@ -447,11 +464,21 @@ class A2UIPresentationCompiler:
                     "agentId": agent.id,
                     "provider": agent.provider,
                     "sections": sections,
-                    "semantic": {"tldr": [], "openQuestions": [], "svgWidget": None, "hydrated": False},
+                    "semantic": {
+                        "tldr": [],
+                        "openQuestions": [],
+                        "svgWidget": None,
+                        "chips": [],
+                        "questionSummary": None,
+                        "hydrated": False,
+                    },
                     "rawRange": raw_range,
                 },
             )
-            self._spawn_bg(self._hydrate_long_doc(session.id, card_id, agent.id, text))
+            if self._legacy_a2ui_hydrators_enabled:
+                self._spawn_bg(self._hydrate_long_doc(session.id, card_id, agent.id, text))
+            if looks_like_question(text):
+                self._spawn_bg(self._hydrate_decision_chips(session.id, card_id, agent.id, text))
             return
 
         # 3. Short / Standard Message (<150 words) — 0ms native GFM bubble (+ optional chips if question)
@@ -532,7 +559,8 @@ class A2UIPresentationCompiler:
                 "rawRange": {"from_seq": max(1, seq_id - 20), "to_seq": seq_id},
             },
         )
-        self._spawn_bg(self._hydrate_diff_intents(session, card_id, diffs))
+        if self._legacy_a2ui_hydrators_enabled:
+            self._spawn_bg(self._hydrate_diff_intents(session, card_id, diffs))
 
     async def _append_card_to_feed(
         self,
@@ -604,19 +632,31 @@ class A2UIPresentationCompiler:
         if not res:
             return
         sid = surface_id_for(session_id)
-        msg = A2uiEnvelope(
-            updateDataModel={
-                "surfaceId": sid,
-                "path": f"/cards/{card_id}/semantic",
-                "value": {
-                    "questionSummary": res.question_summary,
-                    "chips": [o.model_dump() for o in res.options],
-                    "hydrated": True,
-                },
-            }
-        ).to_wire()
+        msgs = [
+            A2uiEnvelope(
+                updateDataModel={
+                    "surfaceId": sid,
+                    "path": f"/cards/{card_id}/semantic/questionSummary",
+                    "value": res.question_summary,
+                }
+            ).to_wire(),
+            A2uiEnvelope(
+                updateDataModel={
+                    "surfaceId": sid,
+                    "path": f"/cards/{card_id}/semantic/chips",
+                    "value": [o.model_dump() for o in res.options],
+                }
+            ).to_wire(),
+            A2uiEnvelope(
+                updateDataModel={
+                    "surfaceId": sid,
+                    "path": f"/cards/{card_id}/semantic/hydrated",
+                    "value": True,
+                }
+            ).to_wire(),
+        ]
         await self.store.append_event(
-            session_id, "a2ui_update", agent_id=agent_id, a2ui_messages=[msg]
+            session_id, "a2ui_update", agent_id=agent_id, a2ui_messages=msgs
         )
 
     async def _hydrate_long_doc(
@@ -626,20 +666,38 @@ class A2UIPresentationCompiler:
         if not res:
             return
         sid = surface_id_for(session_id)
-        msg = A2uiEnvelope(
-            updateDataModel={
-                "surfaceId": sid,
-                "path": f"/cards/{card_id}/semantic",
-                "value": {
-                    "tldr": res.tldr_bullets,
-                    "openQuestions": res.open_questions,
-                    "svgWidget": res.optional_svg_widget,
-                    "hydrated": True,
-                },
-            }
-        ).to_wire()
+        msgs = [
+            A2uiEnvelope(
+                updateDataModel={
+                    "surfaceId": sid,
+                    "path": f"/cards/{card_id}/semantic/tldr",
+                    "value": res.tldr_bullets,
+                }
+            ).to_wire(),
+            A2uiEnvelope(
+                updateDataModel={
+                    "surfaceId": sid,
+                    "path": f"/cards/{card_id}/semantic/openQuestions",
+                    "value": res.open_questions,
+                }
+            ).to_wire(),
+            A2uiEnvelope(
+                updateDataModel={
+                    "surfaceId": sid,
+                    "path": f"/cards/{card_id}/semantic/svgWidget",
+                    "value": res.optional_svg_widget,
+                }
+            ).to_wire(),
+            A2uiEnvelope(
+                updateDataModel={
+                    "surfaceId": sid,
+                    "path": f"/cards/{card_id}/semantic/hydrated",
+                    "value": True,
+                }
+            ).to_wire(),
+        ]
         await self.store.append_event(
-            session_id, "a2ui_update", agent_id=agent_id, a2ui_messages=[msg]
+            session_id, "a2ui_update", agent_id=agent_id, a2ui_messages=msgs
         )
 
     async def _hydrate_diff_intents(

@@ -283,6 +283,7 @@ class LlamaWorkerRelay:
         upstream_base_url: str | None,
         upstream_api_key: str | None = None,
         worker_slot_id: int = 1,
+        worker_reasoning_effort: str = "xhigh",
         slot_isolation: bool = True,
         relay_token: str | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -290,6 +291,7 @@ class LlamaWorkerRelay:
         self.upstream_base_url = (upstream_base_url or "").strip().rstrip("/")
         self.upstream_api_key = (upstream_api_key or "").strip() or None
         self.worker_slot_id = worker_slot_id
+        self.worker_reasoning_effort = (worker_reasoning_effort or "xhigh").strip().lower()
         self.slot_isolation = slot_isolation
         self.relay_token = relay_token or secrets.token_urlsafe(32)
         self._external_client = http_client is not None
@@ -336,9 +338,19 @@ class LlamaWorkerRelay:
             # Hard Slot Isolation for llama.cpp: never allow worker requests onto Slot 0
             patched["id_slot"] = self.worker_slot_id
             patched.setdefault("cache_prompt", True)
-            # Qwen 4 llama.cpp chat template supports low|high|xhigh and rejects medium (HTTP 400)
-            if patched.get("reasoning_effort") == "medium":
-                patched["reasoning_effort"] = "high"
+            # Explicitly guarantee Slot 1 coding reasoning effort (default: xhigh) and
+            # normalize unsupported values (Qwen 4 supports off|low|high|xhigh; rejects medium).
+            raw_effort = patched.get("reasoning_effort")
+            effort = (
+                str(raw_effort).strip().lower()
+                if raw_effort is not None and str(raw_effort).strip()
+                else self.worker_reasoning_effort
+            )
+            if effort == "medium":
+                effort = "high"
+            elif effort == "none":
+                effort = "off"
+            patched["reasoning_effort"] = effort
         return patched
 
     async def proxy_models(

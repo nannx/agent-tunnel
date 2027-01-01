@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import { providerBadgeClass } from '../utils/providerMeta';
 import { MarkdownView } from './MarkdownView';
+import { selectActiveDecisionChips } from '../utils/decisionChips';
 
 interface Props {
   session: SessionRecord;
@@ -234,28 +235,11 @@ export function ChatPane({
     return out;
   }, [entries]);
 
-  // Extract latest Slot 0 quick-reply Decision Chips (if any hydrated on the surface)
-  const latestChips = useMemo(() => {
-    const cards = (surface?.dataModel?.cards as Record<string, Record<string, unknown>>) || {};
-    let best: {
-      agentId: string;
-      questionSummary?: string;
-      chips: Array<{ id: string; label: string; recommended?: boolean }>;
-    } | null = null;
-    for (const card of Object.values(cards)) {
-      const sem = card.semantic as
-        | { chips?: Array<{ id: string; label: string; recommended?: boolean }>; questionSummary?: string }
-        | undefined;
-      if (sem?.chips && sem.chips.length > 0) {
-        best = {
-          agentId: String(card.agentId || 'session'),
-          questionSummary: sem.questionSummary,
-          chips: sem.chips,
-        };
-      }
-    }
-    return best;
-  }, [surface]);
+  // Extract active Slot 0 quick-reply Decision Chips (only for the latest agent turn)
+  const latestChips = useMemo(
+    () => selectActiveDecisionChips(surface, entries),
+    [surface, entries]
+  );
 
   // Merge live ephemeral status with persisted agent records
   const activeWorkingAgents = useMemo(() => {

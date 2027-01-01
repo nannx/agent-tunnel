@@ -149,6 +149,32 @@ def test_llama_worker_relay_auth_slot_pinning_and_streaming(tmp_path: Path):
         assert seen_payloads[-1]["cache_prompt"] is True
         assert seen_payloads[-1]["reasoning_effort"] == "high"
 
+        # 2b. Omitting reasoning_effort explicitly stamps default "xhigh" for max Slot 1 coding quality
+        r_default = client.post(
+            "/internal/llama-worker/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": "write code"}],
+            },
+        )
+        assert r_default.status_code == 200
+        assert seen_payloads[-1]["id_slot"] == 1
+        assert seen_payloads[-1]["reasoning_effort"] == "xhigh"
+
+        # 2c. Explicit supported effort (e.g. high) is preserved
+        r_high = client.post(
+            "/internal/llama-worker/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "model": "Qwen4-35B-A3B",
+                "reasoning_effort": "high",
+                "messages": [{"role": "user", "content": "quick task"}],
+            },
+        )
+        assert r_high.status_code == 200
+        assert seen_payloads[-1]["reasoning_effort"] == "high"
+
         # 3. Streaming SSE passes through cleanly with id_slot=1
         r_stream = client.post(
             "/internal/llama-worker/v1/chat/completions",
