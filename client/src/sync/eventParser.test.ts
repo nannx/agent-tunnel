@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { EventRecord } from '../types';
 import {
+  applyAgentStatusFrame,
   eventToChatEntry,
   eventToVisualizationMeta,
   parseWorkerStateFrame,
@@ -118,6 +119,41 @@ describe('eventParser', () => {
       mode: 'report',
       author: 'agy',
       commit_sha: 'abcdef1',
+    });
+  });
+
+  it('tracks live thought text across tool calls and clears on terminal state', () => {
+    const s1 = applyAgentStatusFrame(undefined, {
+      state: 'RUNNING',
+      activity: 'Thinking: Step 1',
+      thought: 'Step 1: inspect hours\nStep 2: check parking',
+    });
+    expect(s1).toEqual({
+      state: 'RUNNING',
+      activity: 'Thinking: Step 1',
+      thought: 'Step 1: inspect hours\nStep 2: check parking',
+    });
+
+    // Tool call status update without `thought` preserves the latest thought for open Thinking card
+    const s2 = applyAgentStatusFrame(s1, {
+      state: 'RUNNING',
+      activity: 'Fetch oaklandzoo.org/visit',
+    });
+    expect(s2).toEqual({
+      state: 'RUNNING',
+      activity: 'Fetch oaklandzoo.org/visit',
+      thought: 'Step 1: inspect hours\nStep 2: check parking',
+    });
+
+    // Terminal state clears ephemeral thought
+    const s3 = applyAgentStatusFrame(s2, {
+      state: 'IDLE',
+      activity: '',
+    });
+    expect(s3).toEqual({
+      state: 'IDLE',
+      activity: '',
+      thought: undefined,
     });
   });
 });

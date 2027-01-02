@@ -127,6 +127,93 @@ def derive_fallback_title(prompt: str, max_len: int = 48) -> str:
     return candidate[0].upper() + candidate[1:]
 
 
+_RUN_CODE_TOOL_RE = re.compile(r"\btools\.([a-zA-Z0-9_]+)\s*\(")
+_RUN_CODE_URL_RE = re.compile(r"""["'](https?://[^"'\s]{4,300})["']""")
+_RUN_CODE_QUERY_RE = re.compile(r"""\b(?:query|q)\s*[:=]\s*["']([^"'\n]{2,120})["']""")
+_RUN_CODE_CMD_RE = re.compile(r"""\b(?:command|cmd)\s*[:=]\s*["']([^"'\n]{2,120})["']""")
+_RUN_CODE_PATH_RE = re.compile(r"""\b(?:path|file_?path|filePath)\s*[:=]\s*["']([^"'\n]{2,160})["']""")
+
+
+def _shorten_url_for_label(raw_url: str) -> str:
+    """Turn a raw (possibly Jina-proxied) URL into a concise host/path label."""
+    u = raw_url.strip()
+    for proxy_prefix in ("https://r.jina.ai/", "http://r.jina.ai/"):
+        if u.lower().startswith(proxy_prefix):
+            u = u[len(proxy_prefix) :]
+            break
+    u = re.sub(r"^https?://(?:www\.)?", "", u, flags=re.IGNORECASE)
+    u = u.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if len(u) > 54:
+        parts = u.split("/")
+        if len(parts) >= 2:
+            tail = parts[-1] or parts[-2]
+            cand = f"{parts[0]}/…/{tail}"
+            u = cand[:53] + "…" if len(cand) > 54 else cand
+        else:
+            u = u[:53] + "…"
+    return u or raw_url[:48]
+
+
+def _format_run_code_step(code: str) -> tuple[str, str]:
+    """Extract a crisp human-readable action label and clean code preview from `dsh` PTC `run_code`."""
+    clean_code = code.strip()
+    preview = clean_code[:400] + ("…" if len(clean_code) > 400 else "")
+    tool_calls = list(dict.fromkeys(_RUN_CODE_TOOL_RE.findall(clean_code)))
+
+    urls_raw = list(dict.fromkeys(_RUN_CODE_URL_RE.findall(clean_code)))
+    short_urls = [_shorten_url_for_label(u) for u in urls_raw]
+
+    if "web_fetch" in tool_calls and short_urls:
+        first = short_urls[0]
+        extra = f" (+{len(short_urls) - 1} more)" if len(short_urls) > 1 else ""
+        return f"Fetch {first}{extra}"[:100], preview
+
+    if any(t in tool_calls for t in ("web_search", "search_web")):
+        m_q = _RUN_CODE_QUERY_RE.search(clean_code)
+        if m_q:
+            return f'Search "{m_q.group(1).strip()[:70]}"'[:100], preview
+        return "Web search", preview
+
+    if any("bash" in t or t in ("exec", "shell", "terminal") for t in tool_calls):
+        m_cmd = _RUN_CODE_CMD_RE.search(clean_code)
+        if m_cmd:
+            return f"Bash: {m_cmd.group(1).strip()[:80]}"[:100], preview
+        return "Run bash command", preview
+
+    browser_tools = [t for t in tool_calls if "browser" in t or "playwright" in t]
+    if browser_tools:
+        action = browser_tools[0].split("__")[-1].replace("browser_", "").replace("_", " ")
+        if short_urls:
+            return f"Browser {action}: {short_urls[0]}"[:100], preview
+        return f"Browser: {action}"[:100], preview
+
+    file_tools = [t for t in tool_calls if any(k in t for k in ("read_file", "write_file", "edit_file", "glob", "grep", "document"))]
+    if file_tools:
+        action = file_tools[0].split("__")[-1].replace("_", " ").capitalize()
+        m_p = _RUN_CODE_PATH_RE.search(clean_code)
+        if m_p:
+            short_p = "/".join(m_p.group(1).strip().split("/")[-2:])
+            return f"{action}: {short_p}"[:100], preview
+        return f"{action}"[:100], preview
+
+    mcp_tools = [t for t in tool_calls if t.startswith("mcp__")]
+    if mcp_tools:
+        parts = mcp_tools[0].split("__")
+        if len(parts) >= 3:
+            return f"MCP {parts[1]}: {parts[2]}"[:100], preview
+        return f"MCP: {mcp_tools[0]}"[:100], preview
+
+    if tool_calls:
+        listed = ", ".join(tool_calls[:3])
+        extra = f" (+{len(tool_calls) - 3})" if len(tool_calls) > 3 else ""
+        return f"Code: {listed}{extra}"[:100], preview
+
+    first_line = next((ln.strip() for ln in clean_code.splitlines() if ln.strip()), "")
+    if first_line:
+        return f"Code: {first_line[:75]}"[:100], preview
+    return "run_code", preview
+
+
 def _format_tool_step(payload: dict[str, Any]) -> tuple[str, str]:
     """Build a crisp human-readable tool label and short args preview for the Chat work trail."""
     name = str(payload.get("name") or "tool")
@@ -135,6 +222,10 @@ def _format_tool_step(payload: dict[str, Any]) -> tuple[str, str]:
     args = upd.get("args") if isinstance(upd.get("args"), dict) else raw_in
     title = str(upd.get("title") or name)
     kind = str(upd.get("kind") or "")
+
+    # DeepSeek Harness (dsh) Programmatic Tool Calling wraps tools inside `run_code({code: ...})`
+    if (name == "run_code" or title == "run_code") and isinstance(raw_in.get("code"), str) and raw_in["code"].strip():
+        return _format_run_code_step(raw_in["code"])
 
     cmd = raw_in.get("CommandLine") or raw_in.get("command") or payload.get("command")
     path = raw_in.get("Path") or raw_in.get("path") or raw_in.get("filePath")
@@ -146,21 +237,21 @@ def _format_tool_step(payload: dict[str, Any]) -> tuple[str, str]:
 
     if server_name and tool_name:
         label = f"MCP {server_name}: {tool_name}"
-        preview = str(args.get("Arguments") or "")[:240]
+        preview = str(args.get("Arguments") or "")[:320]
     elif cmd:
         label = f"Run: {str(cmd).strip()[:90]}"
-        preview = str(cmd)[:240]
+        preview = str(cmd)[:320]
     elif kind == "execute":
         label = f"Run: {title[:90]}"
-        preview = str(raw_in)[:240] if raw_in else ""
+        preview = str(raw_in)[:320] if raw_in else ""
     elif path:
         short_p = str(path).split("/")[-2:]
         verb = kind.capitalize() if kind in ("read", "edit", "write", "delete") else "File"
         label = f"{verb} {'/'.join(short_p)}"
-        preview = str(path)[:240]
+        preview = str(path)[:320]
     else:
         label = title[:100]
-        preview = str(raw_in)[:240] if raw_in else ""
+        preview = str(raw_in)[:320] if raw_in else ""
 
     return label, preview
 
@@ -1436,15 +1527,16 @@ class SessionHub:
                 current_activity=event.payload.get("activity"),
                 native_thread_id=event.payload.get("native_thread_id"),
             )
-            self.store.publish_live_frame(
-                {
-                    "kind": "agent_status",
-                    "session_id": session.id,
-                    "agent_id": agent.id,
-                    "state": event.payload.get("state") or agent.state,
-                    "activity": event.payload.get("activity") or agent.current_activity,
-                }
-            )
+            live_status: dict[str, Any] = {
+                "kind": "agent_status",
+                "session_id": session.id,
+                "agent_id": agent.id,
+                "state": event.payload.get("state") or agent.state,
+                "activity": event.payload.get("activity") or agent.current_activity,
+            }
+            if isinstance(event.payload.get("thought"), str):
+                live_status["thought"] = event.payload["thought"]
+            self.store.publish_live_frame(live_status)
         elif event.kind == "tool_use":
             tname = str(event.payload.get("name") or "tool")
             label, preview = _format_tool_step(event.payload)

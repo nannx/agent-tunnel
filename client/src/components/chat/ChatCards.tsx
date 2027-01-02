@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   ApprovalGateRecord,
   ChatEntry,
@@ -47,8 +47,9 @@ export function ToolGroupCard({
   steps: ChatEntry[];
 }) {
   const [open, setOpen] = useState(false);
-  const summaryLabels = steps
-    .slice(0, 3)
+  // Show the most recent 3 step labels so long multi-step runs stay informative while collapsed
+  const recentLabels = steps
+    .slice(-3)
     .map((s) => s.label || s.name || 'step')
     .join(' · ');
 
@@ -67,28 +68,98 @@ export function ToolGroupCard({
           <span className="text-xs font-medium text-slate-300 shrink-0">
             {steps.length} {steps.length === 1 ? 'step' : 'steps'}
           </span>
-          <span className="text-xs text-slate-400 truncate">{summaryLabels}</span>
+          <span className="text-xs text-slate-400 truncate">{recentLabels}</span>
         </div>
         <span className="text-[11px] text-slate-500 shrink-0">{open ? 'Hide' : 'Details'}</span>
       </button>
 
       {open && (
-        <div className="border-t border-slate-800/80 px-3 py-2 space-y-1.5 bg-slate-950/60">
+        <div className="border-t border-slate-800/80 px-3 py-2 space-y-2 bg-slate-950/60">
           {steps.map((step) => (
-            <div key={step.seq_id} className="text-xs space-y-0.5">
+            <div key={step.seq_id} className="text-xs space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-slate-200 break-all">
+                <span className="font-mono text-slate-200 break-words">
                   • {step.label || step.name}
                 </span>
                 <span className="text-[10px] text-slate-500 shrink-0">{formatChatTime(step.created_at)}</span>
               </div>
               {step.preview && (
-                <div className="pl-3 font-mono text-[11px] text-slate-400 break-all line-clamp-3">
+                <pre className="ml-3 rounded-lg border border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-slate-400 whitespace-pre-wrap break-words max-h-32 overflow-y-auto">
                   {step.preview}
-                </div>
+                </pre>
               )}
             </div>
           ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function LiveThinkingCard({
+  agentId,
+  provider,
+  thought,
+  isActivelyThinking,
+}: {
+  agentId: string;
+  provider?: string;
+  thought: string;
+  isActivelyThinking: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const bodyRef = useRef<HTMLPreElement | null>(null);
+  const stickToBottomRef = useRef(true);
+
+  const compactTail = (() => {
+    const oneLine = thought.replace(/\s+/g, ' ').trim();
+    if (oneLine.length <= 110) return oneLine;
+    return '…' + oneLine.slice(-109).trimStart();
+  })();
+
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (!open || !el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [open, thought]);
+
+  const handleScroll = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
+  };
+
+  return (
+    <div className="rounded-xl border border-indigo-500/35 bg-slate-900/65 overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full min-h-[38px] px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-900/95 active:bg-slate-800/70"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-indigo-400 text-xs">{open ? '▾' : '▸'}</span>
+          <span
+            className={`px-1.5 py-0.5 rounded border text-[11px] font-mono shrink-0 ${providerBadgeClass(provider)}`}
+          >
+            @{agentId}
+          </span>
+          <span className="text-xs font-medium text-indigo-300 shrink-0">
+            {isActivelyThinking ? 'Thinking' : 'Last thought'}
+          </span>
+          <span className="text-xs text-slate-400 truncate">{compactTail}</span>
+        </div>
+        <span className="text-[11px] text-indigo-300/80 shrink-0">{open ? 'Hide' : 'View'}</span>
+      </button>
+
+      {open && (
+        <div className="border-t border-indigo-500/20 bg-slate-950/75">
+          <pre
+            ref={bodyRef}
+            onScroll={handleScroll}
+            className="px-3 py-2.5 font-mono text-[11px] leading-relaxed text-slate-300 whitespace-pre-wrap break-words max-h-64 overflow-y-auto"
+          >
+            {thought}
+          </pre>
         </div>
       )}
     </div>

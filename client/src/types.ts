@@ -37,6 +37,12 @@ export type WorkflowPreset =
 export type GateDecision = 'accept' | 'acceptForSession' | 'decline' | 'cancel';
 export type LandMode = 'gh_pr' | 'local_merge' | 'keep_worktree';
 
+export interface LiveAgentStatus {
+  state: string;
+  activity: string;
+  thought?: string;
+}
+
 export interface AgentRecord {
   id: string;
   session_id: string;

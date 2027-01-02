@@ -7,6 +7,7 @@ import type {
   GateDecision,
   GatewayStatus,
   LandMode,
+  LiveAgentStatus,
   LocalGpuSnapshot,
   MediaAttachment,
   MediaAttachmentInput,
@@ -37,7 +38,7 @@ interface Props {
   visualizations: VisualizationMeta[];
   decisionChips?: DecisionChipsState;
   streamingByAgent: Record<string, { text: string; provider?: string }>;
-  liveStatusByAgent: Record<string, { state: string; activity: string }>;
+  liveStatusByAgent: Record<string, LiveAgentStatus>;
   onBack: () => void;
   onSend: (
     target: string,

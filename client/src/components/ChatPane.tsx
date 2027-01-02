@@ -5,6 +5,7 @@ import type {
   ChatEntry,
   DecisionChipsState,
   GateDecision,
+  LiveAgentStatus,
   MediaAttachment,
   MediaAttachmentInput,
   ScheduledEventRecord,
@@ -20,6 +21,7 @@ import {
   deliveryStatusLabel,
   DiffBlockCard,
   formatChatTime,
+  LiveThinkingCard,
   PendingSchedulesStrip,
   ToolGroupCard,
 } from './chat/ChatCards';
@@ -44,7 +46,7 @@ interface Props {
   pendingSchedules: ScheduledEventRecord[];
   decisionChips?: DecisionChipsState;
   streamingByAgent: Record<string, { text: string; provider?: string }>;
-  liveStatusByAgent: Record<string, { state: string; activity: string }>;
+  liveStatusByAgent: Record<string, LiveAgentStatus>;
   onSend: (
     target: string,
     text: string,
@@ -143,6 +145,7 @@ export function ChatPane({
           ...a,
           state: live?.state || a.state,
           current_activity: live?.activity || a.current_activity,
+          liveThought: live?.thought,
         };
       })
       .filter((a) => a.state === 'RUNNING' || a.state === 'QUEUED');
@@ -504,30 +507,43 @@ export function ChatPane({
             </div>
           ))}
 
-          {/* Live Working / GPU Queued Status Banner */}
+          {/* Live Working / GPU Queued Status Banner + Click-to-Expand Thinking Card */}
           {activeWorkingAgents.length > 0 && (
             <div className="space-y-1.5">
               {activeWorkingAgents.map((a) => {
                 const isQueued = a.state === 'QUEUED';
+                const isThinkingActivity = (a.current_activity || '').startsWith('Thinking');
+                const hasThought = !isQueued && Boolean(a.liveThought && a.liveThought.trim());
                 return (
-                  <div
-                    key={`work_${a.id}`}
-                    className={`rounded-xl border px-3 py-2.5 flex items-center gap-2.5 text-xs ${
-                      isQueued
-                        ? 'border-amber-500/40 bg-amber-950/20 text-amber-200'
-                        : 'border-indigo-500/35 bg-indigo-950/25 text-indigo-200'
-                    }`}
-                  >
-                    <span
-                      className={`w-2 h-2 rounded-full shrink-0 animate-pulse ${
-                        isQueued ? 'bg-amber-400' : 'bg-indigo-400'
+                  <div key={`work_${a.id}`} className="space-y-1.5">
+                    {hasThought && (
+                      <LiveThinkingCard
+                        agentId={a.id}
+                        provider={a.provider}
+                        thought={a.liveThought!}
+                        isActivelyThinking={isThinkingActivity}
+                      />
+                    )}
+                    <div
+                      className={`rounded-xl border px-3 py-2.5 flex items-center gap-2.5 text-xs ${
+                        isQueued
+                          ? 'border-amber-500/40 bg-amber-950/20 text-amber-200'
+                          : 'border-indigo-500/35 bg-indigo-950/25 text-indigo-200'
                       }`}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <span className="font-mono font-semibold">@{a.id}</span>{' '}
-                      <span className="opacity-90">
-                        {a.current_activity || (isQueued ? 'Queued for local GPU…' : 'Working…')}
-                      </span>
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 animate-pulse ${
+                          isQueued ? 'bg-amber-400' : 'bg-indigo-400'
+                        }`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <span className="font-mono font-semibold">@{a.id}</span>{' '}
+                        <span className="opacity-90">
+                          {hasThought && isThinkingActivity
+                            ? 'Thinking… (tap card above to inspect)'
+                            : a.current_activity || (isQueued ? 'Queued for local GPU…' : 'Working…')}
+                        </span>
+                      </div>
                     </div>
                   </div>
                 );

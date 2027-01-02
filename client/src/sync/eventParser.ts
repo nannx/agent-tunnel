@@ -3,6 +3,7 @@ import type {
   DiffFileEntry,
   EventRecord,
   GatewayStatus,
+  LiveAgentStatus,
   MediaAttachment,
   VisualizationMeta,
 } from '../types';
@@ -24,6 +25,24 @@ export function parseWorkerStateFrame(msg: Record<string, unknown>): GatewayStat
     total_wakes: typeof msg.total_wakes === 'number' ? msg.total_wakes : undefined,
     last_wake_at: typeof msg.last_wake_at === 'number' ? msg.last_wake_at : null,
   };
+}
+
+export function applyAgentStatusFrame(
+  prev: LiveAgentStatus | undefined,
+  msg: { state?: unknown; activity?: unknown; thought?: unknown }
+): LiveAgentStatus {
+  const state = String(msg.state || '');
+  const activity = String(msg.activity || '');
+  const isTerminal = state === 'IDLE' || state === 'COMPLETED' || state === 'FAILED';
+  let thought: string | undefined;
+  if (isTerminal) {
+    thought = undefined;
+  } else if (typeof msg.thought === 'string') {
+    thought = msg.thought.trim().length > 0 ? msg.thought : undefined;
+  } else {
+    thought = prev?.thought;
+  }
+  return { state, activity, thought };
 }
 
 export function eventToChatEntry(ev: EventRecord): ChatEntry | null {

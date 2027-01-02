@@ -72,8 +72,10 @@ class AcpDriver(JsonRpcStdioDriver):
         self._prompt_task: asyncio.Task[None] | None = None
         self._message_buf: list[str] = []
         self._thought_buf: list[str] = []
+        self._thought_full: str = ""
+        self._thought_max_chars: int = 6000
         self._last_thought_emit: float = 0.0
-        self._thought_emit_interval: float = 1.5
+        self._thought_emit_interval: float = 0.9
         self.last_context_usage: dict[str, int] | None = None
         self.server_info: dict[str, Any] = {}
         self.prompt_capabilities: dict[str, Any] = {}
@@ -324,6 +326,7 @@ class AcpDriver(JsonRpcStdioDriver):
         my_gen = self._active_turn_gen
         self._active_turn_done.clear()
         self._thought_buf.clear()
+        self._thought_full = ""
         self._last_thought_emit = 0.0
         await self.flush_message_buffer()
         try:
@@ -569,10 +572,17 @@ class AcpDriver(JsonRpcStdioDriver):
                 delta = str(content.get("text") or "")
                 if delta:
                     self._thought_buf.append(delta)
-                    # Keep a bounded rolling tail so long reasoning traces never grow memory
+                    # Keep a bounded rolling tail for the 1-line compact activity summary
                     if len(self._thought_buf) > 32:
                         tail_joined = "".join(self._thought_buf)[-240:]
                         self._thought_buf = [tail_joined]
+                    self._thought_full += delta
+                    if len(self._thought_full) > self._thought_max_chars:
+                        trimmed = self._thought_full[-self._thought_max_chars :]
+                        nl_idx = trimmed.find("\n")
+                        if 0 < nl_idx < 400:
+                            trimmed = trimmed[nl_idx + 1 :]
+                        self._thought_full = "…\n" + trimmed
                 now = time.monotonic()
                 if self._last_thought_emit == 0.0 or (now - self._last_thought_emit) >= self._thought_emit_interval:
                     self._last_thought_emit = now
@@ -585,11 +595,16 @@ class AcpDriver(JsonRpcStdioDriver):
                             kind="state_change",
                             session_id=self.session_id,
                             agent_id=self.agent_id,
-                            payload={"state": "RUNNING", "activity": activity},
+                            payload={
+                                "state": "RUNNING",
+                                "activity": activity,
+                                "thought": self._thought_full,
+                            },
                         )
                     )
             elif utype == "agent_message_chunk":
                 self._thought_buf.clear()
+                self._thought_full = ""
                 self._last_thought_emit = 0.0
                 content = upd.get("content") or {}
                 ctype = str(content.get("type") or "text")
@@ -625,6 +640,7 @@ class AcpDriver(JsonRpcStdioDriver):
             elif utype in ("tool_call", "tool_call_update"):
                 if utype == "tool_call":
                     self._thought_buf.clear()
+                    self._thought_full = ""
                     self._last_thought_emit = 0.0
                     await self.flush_message_buffer()
                 await self.on_event(

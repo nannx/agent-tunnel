@@ -676,3 +676,115 @@ def test_dsh_subagent_mcp_default_timeout_is_600s() -> None:
     inv = next(t for t in tools if t["name"] == "board_invoke_subagent")
     assert inv["inputSchema"]["properties"]["timeout_sec"]["default"] == 600
     assert inv["inputSchema"]["properties"]["timeout_sec"]["maximum"] == 1200
+
+
+def test_format_tool_step_parses_dsh_run_code_actions() -> None:
+    from backend.session_hub import _format_tool_step
+
+    # 1. Multi-URL Jina-proxied web_fetch inside run_code
+    label, preview = _format_tool_step(
+        {
+            "name": "run_code",
+            "update": {
+                "title": "run_code",
+                "rawInput": {
+                    "code": (
+                        '\nconst urls = [\n'
+                        '  "https://r.jina.ai/http://www.oaklandzoo.org/visit",\n'
+                        '  "https://r.jina.ai/http://www.fairyland.org/hours"\n'
+                        '];\nfor (const u of urls) { await tools.web_fetch({ url: u }); }\n'
+                    )
+                },
+            },
+        }
+    )
+    assert label == "Fetch oaklandzoo.org/visit (+1 more)"
+    assert preview.startswith("const urls = [")
+    assert "{'code':" not in preview
+
+    # 2. web_search inside run_code
+    label2, _ = _format_tool_step(
+        {
+            "name": "run_code",
+            "update": {
+                "title": "run_code",
+                "rawInput": {"code": 'const res = await tools.web_search({ query: "San Ramon toddler parks" });'},
+            },
+        }
+    )
+    assert label2 == 'Search "San Ramon toddler parks"'
+
+    # 3. bash inside run_code
+    label3, _ = _format_tool_step(
+        {
+            "name": "run_code",
+            "update": {
+                "title": "run_code",
+                "rawInput": {"code": 'await tools.persistent_bash({ command: "pytest server/tests -q" });'},
+            },
+        }
+    )
+    assert label3 == "Bash: pytest server/tests -q"
+
+    # 4. browser tool inside run_code
+    label4, _ = _format_tool_step(
+        {
+            "name": "run_code",
+            "update": {
+                "title": "run_code",
+                "rawInput": {"code": 'await tools.mcp__browser__browser_navigate({ url: "https://example.com/app" });'},
+            },
+        }
+    )
+    assert label4 == "Browser navigate: example.com/app"
+
+
+@pytest.mark.asyncio
+async def test_acp_driver_streams_multiline_thought_in_state_change(tmp_path: Path) -> None:
+    events: list[DriverEvent] = []
+
+    async def _on_event(ev: DriverEvent) -> None:
+        events.append(ev)
+
+    drv = DshAcpDriver(
+        dsh_bin="/usr/local/bin/dsh",
+        state_dir=tmp_path,
+        llama_server_url="http://127.0.0.1:8443/internal/llama-worker/v1",
+        session_id="sess_thought",
+        agent_id="deepseek",
+        worktree_path=tmp_path,
+        mcp_url="http://127.0.0.1:8443/mcp/sessions/sess_thought",
+        mcp_token="tok",
+        on_event=_on_event,
+    )
+    drv._thought_emit_interval = 0.0  # Emit immediately for deterministic test
+
+    await drv._handle_rpc_message(
+        {
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "Step 1: check zoo hours.\n"},
+                }
+            },
+        }
+    )
+    await drv._handle_rpc_message(
+        {
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "Step 2: verify parking & stroller access."},
+                }
+            },
+        }
+    )
+
+    state_events = [e for e in events if e.kind == "state_change"]
+    assert len(state_events) == 2
+    latest = state_events[-1].payload
+    assert latest["activity"].startswith("Thinking:")
+    assert latest["thought"] == "Step 1: check zoo hours.\nStep 2: verify parking & stroller access."
+

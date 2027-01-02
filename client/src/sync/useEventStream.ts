@@ -3,6 +3,7 @@ import { apiUrl, wsUrl } from '../config';
 import { mergeChatEntries } from '../utils/chatOrder';
 import { eventToDecisionChips } from '../utils/decisionChips';
 import {
+  applyAgentStatusFrame,
   eventToChatEntry,
   eventToVisualizationMeta,
   parseWorkerStateFrame,
@@ -23,6 +24,7 @@ import type {
   EventRecord,
   FleetSnapshot,
   GatewayStatus,
+  LiveAgentStatus,
   VisualizationMeta,
 } from '../types';
 import {
@@ -70,7 +72,7 @@ export function useEventStream() {
   >({});
   const [streamingState, setStreamingState] = useState<StreamingState>(() => emptyStreamingState());
   const [liveStatusBySession, setLiveStatusBySession] = useState<
-    Record<string, Record<string, { state: string; activity: string }>>
+    Record<string, Record<string, LiveAgentStatus>>
   >({});
   const [lastSeq, setLastSeq] = useState<number>(() => {
     const saved = localStorage.getItem(SEQ_STORAGE_KEY);
@@ -484,10 +486,7 @@ export function useEventStream() {
                 ...prev,
                 [sid]: {
                   ...(prev[sid] || {}),
-                  [aid]: {
-                    state: String(msg.state || ''),
-                    activity: String(msg.activity || ''),
-                  },
+                  [aid]: applyAgentStatusFrame(prev[sid]?.[aid], msg),
                 },
               }));
             }
@@ -514,9 +513,21 @@ export function useEventStream() {
               ...prev,
               [ev.session_id]: mergeChatEntries(prev[ev.session_id] || [], [ce]),
             }));
-            // Clear any ephemeral streaming bubble once the agent's persisted message or error lands
+            // Clear any ephemeral streaming bubble & live thought once the agent's persisted message or error lands
             if (ce.entry_type === 'agent_message' || ce.entry_type === 'error') {
               setStreamingState((prev) => clearAgentStreaming(prev, ev.session_id, ce.agent_id));
+              setLiveStatusBySession((prev) => {
+                const sessMap = prev[ev.session_id];
+                const cur = sessMap?.[ce.agent_id];
+                if (!cur?.thought) return prev;
+                return {
+                  ...prev,
+                  [ev.session_id]: {
+                    ...sessMap,
+                    [ce.agent_id]: { ...cur, thought: undefined },
+                  },
+                };
+              });
             }
           }
           const vizMeta = eventToVisualizationMeta(ev);
