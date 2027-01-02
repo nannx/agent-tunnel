@@ -1,14 +1,16 @@
 # `storage/` — 24/7 Media & File Storage Tier (Rust)
 
-Lightweight standalone Rust object-storage service (`agent-tunnel-storage`, ~1.7 MiB release binary, ~5 MiB idle RSS) designed to run 24/7 on a dedicated always-on LAN Linux host (e.g. spare laptop or mini-PC) behind `tailscale serve`.
+Lightweight standalone Rust object-storage service (`agent-tunnel-storage`, ~1.7 MiB release binary, ~5 MiB idle RSS) designed to run 24/7 on a dedicated LAN Linux host behind `tailscale serve`.
 
-Keeps large user uploads and agent-generated media (images, videos, audio clips, PDFs, archives) off the Raspberry Pi Edge Gateway while enabling instant mobile streaming even while the GPU desktop is asleep.
+Keeps large user uploads and agent-generated media (images, videos, audio clips, PDFs, archives) off the Edge Gateway (`gateway/`) while enabling direct mobile uploads and instant HTTP `206 Range` playback even while the GPU desktop (`server/`) is asleep.
 
-## Features
-- **HMAC-SHA256 Presigned Transfers:** Conforms to [`../protocol/storage_presign.json`](../protocol/storage_presign.json) shared identically across Rust (`storage/`, `gateway/rust/`) and Python (`gateway/`, `server/`).
-- **Direct Single-PUT & Resumable Chunked Uploads:** Streams uploads directly from Phone/Web over Tailscale HTTPS (`POST /v1/uploads/{id}/parts/{n}`, `POST /v1/uploads/{id}/complete`) with SHA-256 verification and `max_upload_mb` enforcement.
-- **Zero-Copy Streaming & HTTP 206 Range Support:** Serves video/audio scrubbing, inline PDFs (`disp=inline`), and downloads (`disp=attachment`) directly from disk with strict path traversal protection.
-- **Automatic Disk Hygiene:** Enforces `max_disk_gb` quotas and expires orphaned incomplete uploads (`orphan_upload_ttl_hours`).
+## Protocol & Features
+- **Canonical HMAC-SHA256 Presign Contract:** Implements [`../protocol/storage_presign.json`](../protocol/storage_presign.json) identically with Rust (`gateway/rust/`) and Python (`gateway/`, `server/`).
+- **Dual-Path Topology:**
+  - **Public Tailscale HTTPS (`public_url`):** Mobile/web clients upload directly (single `PUT` or resumable chunked `POST /v1/uploads/{id}/parts/{n}` + `/complete` with SHA-256 verification) and stream downloads via `gateway/` `307` redirects.
+  - **Fast LAN HTTP (`lan_url`):** Desktop `server/` pulls user inputs and pushes preprocessed previews/agent outputs over LAN without hairpinning through Tailscale.
+- **Zero-Copy Streaming & Inline Previews:** Serves HTTP `206 Range` scrubbing for video/audio, `disp=inline` for PDFs & images, and `disp=attachment` for downloads with strict path-traversal protection.
+- **Automatic Disk Hygiene:** Enforces `max_upload_mb` and `max_disk_gb` quotas and expires orphaned incomplete uploads (`orphan_upload_ttl_hours`).
 - **XDG-Standard Self-Contained Install:** Installs binary + `0600` env file under `~/.local/share/agent-tunnel-storage` and stores objects under `~/.local/state/agent-tunnel-storage` (configurable via `[storage].data_dir`).
 
 ## Configuration (`agent-tunnel.toml`)
