@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentRecord,
   ApprovalGateRecord,
@@ -13,6 +13,15 @@ import { providerBadgeClass } from '../utils/providerMeta';
 import { MarkdownView } from './MarkdownView';
 import { selectActiveDecisionChips } from '../utils/decisionChips';
 import { partitionChatEntries } from '../utils/chatOrder';
+import {
+  countUnreadMessages,
+  evaluateScrollPosition,
+  formatJumpToBottom,
+  getDistanceFromBottom,
+  getMaxPersistedSeq,
+  shouldDetachOnUpwardIntent,
+  type ScrollFollowState,
+} from '../utils/chatScroll';
 import {
   formatScheduleCadence,
   formatScheduleCountdown,
@@ -209,8 +218,15 @@ export function ChatPane({
   const [hardInterrupt, setHardInterrupt] = useState(false);
   const [sending, setSending] = useState(false);
   const [schedulesExpanded, setSchedulesExpanded] = useState(false);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const [showJumpButton, setShowJumpButton] = useState(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const followStateRef = useRef<ScrollFollowState>({ following: true, jumpingToBottom: false });
+  const prevScrollTopRef = useRef<number>(0);
+  const savedScrollTopRef = useRef<number | null>(null);
+  const wasHiddenRef = useRef<boolean>(false);
+  const touchStartYRef = useRef<number | null>(null);
+  const jumpFinishTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const valid = new Set(['@session', ...agents.map((a) => `@${a.id}`)]);
@@ -272,11 +288,159 @@ export function ChatPane({
   }, [agents, liveStatusByAgent]);
 
   const streamingEntries = Object.entries(streamingByAgent).filter(([, v]) => v.text.trim().length > 0);
+  const streamingCharCount = streamingEntries.reduce((acc, [, v]) => acc + v.text.length, 0);
+  const maxPersistedSeq = useMemo(() => getMaxPersistedSeq(entries), [entries]);
+  const [seenSeq, setSeenSeq] = useState<number>(maxPersistedSeq);
 
-  // Auto-scroll smoothly when new messages or streaming tokens arrive
+  const unreadMessages = useMemo(
+    () => (showJumpButton ? countUnreadMessages(entries, seenSeq) : 0),
+    [entries, seenSeq, showJumpButton]
+  );
+
+  const jumpDisplay = useMemo(
+    () =>
+      formatJumpToBottom({
+        unreadMessages,
+        pendingGatesCount: pendingGates.length,
+        isStreaming: streamingEntries.length > 0,
+        hasWorkingAgents: activeWorkingAgents.length > 0,
+      }),
+    [unreadMessages, pendingGates.length, streamingEntries.length, activeWorkingAgents.length]
+  );
+
+  const cancelJumpTimer = useCallback(() => {
+    if (jumpFinishTimerRef.current !== null) {
+      window.clearTimeout(jumpFinishTimerRef.current);
+      jumpFinishTimerRef.current = null;
+    }
+  }, []);
+
+  const scrollToBottomInstant = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight <= 0) return;
+    el.scrollTop = el.scrollHeight;
+    prevScrollTopRef.current = el.scrollTop;
+  }, []);
+
+  const jumpToBottom = useCallback(
+    (behavior: ScrollBehavior = 'smooth') => {
+      cancelJumpTimer();
+      const el = scrollRef.current;
+      setShowJumpButton(false);
+      setSeenSeq(maxPersistedSeq);
+      savedScrollTopRef.current = null;
+
+      if (!el || el.clientHeight <= 0) {
+        followStateRef.current = { following: true, jumpingToBottom: false };
+        return;
+      }
+
+      if (behavior === 'auto' || getDistanceFromBottom(el) <= 48) {
+        followStateRef.current = { following: true, jumpingToBottom: false };
+        scrollToBottomInstant();
+        return;
+      }
+
+      followStateRef.current = { following: false, jumpingToBottom: true };
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      // Fallback in case new streaming text extends scrollHeight mid-animation
+      jumpFinishTimerRef.current = window.setTimeout(() => {
+        jumpFinishTimerRef.current = null;
+        if (followStateRef.current.jumpingToBottom) {
+          followStateRef.current = { following: true, jumpingToBottom: false };
+          scrollToBottomInstant();
+          setShowJumpButton(false);
+        }
+      }, 650);
+    },
+    [cancelJumpTimer, maxPersistedSeq, scrollToBottomInstant]
+  );
+
+  const detachOnUpwardIntent = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || !shouldDetachOnUpwardIntent(el)) return;
+    cancelJumpTimer();
+    followStateRef.current = { following: false, jumpingToBottom: false };
+  }, [cancelJumpTimer]);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight <= 0) return;
+    const next = evaluateScrollPosition({
+      metrics: el,
+      prevScrollTop: prevScrollTopRef.current,
+      state: followStateRef.current,
+    });
+    prevScrollTopRef.current = el.scrollTop;
+    followStateRef.current = next;
+
+    if (next.following) {
+      cancelJumpTimer();
+      savedScrollTopRef.current = null;
+      setShowJumpButton(false);
+      setSeenSeq((prev) => (maxPersistedSeq > prev ? maxPersistedSeq : prev));
+    } else if (!next.jumpingToBottom) {
+      savedScrollTopRef.current = el.scrollTop;
+      setShowJumpButton(true);
+    }
+  }, [cancelJumpTimer, maxPersistedSeq]);
+
+  // Reset follow state cleanly when switching sessions
+  useLayoutEffect(() => {
+    cancelJumpTimer();
+    followStateRef.current = { following: true, jumpingToBottom: false };
+    savedScrollTopRef.current = null;
+    setShowJumpButton(false);
+    setSeenSeq(maxPersistedSeq);
+    scrollToBottomInstant();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.id]);
+
+  // Follow live updates ONLY when the user is already pinned at the bottom.
+  // If the user scrolled up to read earlier messages, never drag them back down.
+  useLayoutEffect(() => {
+    if (!followStateRef.current.following) return;
+    scrollToBottomInstant();
+    setSeenSeq((prev) => (maxPersistedSeq > prev ? maxPersistedSeq : prev));
+  }, [
+    entries.length,
+    streamingCharCount,
+    activeWorkingAgents.length,
+    pendingGates.length,
+    latestChips?.toSeq,
+    maxPersistedSeq,
+    scrollToBottomInstant,
+  ]);
+
+  // Handle container visibility transitions (mobile Chat <-> Visualize tab) and viewport resizes
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [entries.length, streamingEntries.length, pendingGates.length]);
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(() => {
+      if (el.clientHeight <= 0) {
+        wasHiddenRef.current = true;
+        return;
+      }
+      if (wasHiddenRef.current) {
+        wasHiddenRef.current = false;
+        if (followStateRef.current.following) {
+          scrollToBottomInstant();
+        } else if (savedScrollTopRef.current !== null) {
+          el.scrollTop = savedScrollTopRef.current;
+          prevScrollTopRef.current = el.scrollTop;
+        }
+        return;
+      }
+      if (followStateRef.current.following) {
+        scrollToBottomInstant();
+      }
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      cancelJumpTimer();
+    };
+  }, [cancelJumpTimer, scrollToBottomInstant]);
 
   const submit = async () => {
     const text = draft.trim();
@@ -286,6 +450,7 @@ export function ChatPane({
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
+    jumpToBottom('auto');
     try {
       await onSend(target, text, hardInterrupt);
       setHardInterrupt(false);
@@ -381,7 +546,33 @@ export function ChatPane({
       )}
 
       {/* Scrollable Chat History */}
-      <div className="flex-1 overflow-y-auto px-3.5 sm:px-4 py-4 space-y-3">
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          onWheel={(e) => {
+            if (e.deltaY < 0) detachOnUpwardIntent();
+          }}
+          onTouchStart={(e) => {
+            touchStartYRef.current = e.touches[0]?.clientY ?? null;
+          }}
+          onTouchMove={(e) => {
+            const y = e.touches[0]?.clientY;
+            if (touchStartYRef.current !== null && y !== undefined && y - touchStartYRef.current > 8) {
+              detachOnUpwardIntent();
+            }
+          }}
+          onTouchEnd={() => {
+            touchStartYRef.current = null;
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') {
+              detachOnUpwardIntent();
+            }
+          }}
+          style={{ overflowAnchor: 'auto' }}
+          className="flex-1 overflow-y-auto overscroll-contain px-3.5 sm:px-4 py-4 space-y-3"
+        >
         {blocks.length === 0 && streamingEntries.length === 0 && optimisticEntries.length === 0 && (
           <div className="rounded-2xl border border-dashed border-slate-800 p-6 text-center space-y-1.5">
             <div className="text-sm font-semibold text-slate-200">Session Ready</div>
@@ -636,7 +827,10 @@ export function ChatPane({
                 <button
                   key={c.id}
                   type="button"
-                  onClick={() => void onSend(`@${latestChips.agentId}`, c.label, false)}
+                  onClick={() => {
+                    jumpToBottom('auto');
+                    void onSend(`@${latestChips.agentId}`, c.label, false);
+                  }}
                   className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-medium border transition ${
                     c.recommended
                       ? 'bg-indigo-600/30 border-indigo-400/70 text-indigo-100 hover:bg-indigo-600/50'
@@ -651,7 +845,39 @@ export function ChatPane({
           </div>
         )}
 
-        <div ref={bottomRef} />
+        </div>
+
+        {/* User-controlled "Jump to bottom" floating pill when reading earlier messages */}
+        {showJumpButton && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3">
+            <button
+              type="button"
+              onClick={() => jumpToBottom('smooth')}
+              aria-label={jumpDisplay.label}
+              className={`pointer-events-auto inline-flex items-center gap-2 min-h-[36px] px-3.5 py-1.5 rounded-full border shadow-lg backdrop-blur-md text-xs font-semibold transition active:scale-95 ${
+                jumpDisplay.tone === 'amber'
+                  ? 'bg-amber-950/90 border-amber-400/70 text-amber-100 hover:bg-amber-900/95'
+                  : jumpDisplay.tone === 'indigo'
+                    ? 'bg-indigo-600/95 border-indigo-400/70 text-white hover:bg-indigo-500'
+                    : 'bg-slate-900/90 border-slate-700/90 text-slate-100 hover:border-slate-500 hover:bg-slate-800/95'
+              }`}
+            >
+              {jumpDisplay.pulse && (
+                <span
+                  className={`w-1.5 h-1.5 rounded-full animate-pulse ${
+                    jumpDisplay.tone === 'amber'
+                      ? 'bg-amber-300'
+                      : jumpDisplay.tone === 'indigo'
+                        ? 'bg-white'
+                        : 'bg-indigo-400'
+                  }`}
+                />
+              )}
+              <span>{jumpDisplay.label}</span>
+              <span aria-hidden="true" className="text-sm leading-none">↓</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Pinned Bottom Composer */}
