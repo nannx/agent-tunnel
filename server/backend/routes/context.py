@@ -11,6 +11,7 @@ from fastapi import Request
 from backend.auth import RequestAuth
 from backend.config import Settings
 from backend.linux_supervisor import SleepInhibitor
+from backend.media import MediaService
 from backend.power_manager import PowerManager
 from backend.presentation.visualize_repo import VisualizeEngine
 from backend.provider_quota import ProviderQuotaService
@@ -24,6 +25,7 @@ class ServerContext:
     store: EventStore
     hub: SessionHub
     visualize: VisualizeEngine
+    media: MediaService
     quotas: ProviderQuotaService
     power: PowerManager
     sleep_inhibitor: SleepInhibitor

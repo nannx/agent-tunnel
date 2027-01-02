@@ -8,6 +8,8 @@ import type {
   GatewayStatus,
   LandMode,
   LocalGpuSnapshot,
+  MediaAttachment,
+  MediaAttachmentInput,
   PowerStatusSnapshot,
   ProviderDescriptor,
   ProviderType,
@@ -17,6 +19,7 @@ import type {
 } from '../types';
 import { DEFAULT_PROVIDERS, defaultAgentOption, providerPillClass } from '../utils/providerMeta';
 import { ChatPane } from './ChatPane';
+import { SessionMediaDrawer } from './chat/MediaCards';
 import { ScheduleModal } from './ScheduleModal';
 import { VisualizePane } from './VisualizePane';
 import { WorkerStatusControls } from './WorkerStatusControls';
@@ -36,7 +39,13 @@ interface Props {
   streamingByAgent: Record<string, { text: string; provider?: string }>;
   liveStatusByAgent: Record<string, { state: string; activity: string }>;
   onBack: () => void;
-  onSend: (target: string, text: string, hardInterrupt: boolean) => Promise<void>;
+  onSend: (
+    target: string,
+    text: string,
+    hardInterrupt: boolean,
+    attachments?: MediaAttachmentInput[],
+    attachmentPreviews?: MediaAttachment[]
+  ) => Promise<void>;
   onResolveGate: (gateId: string, decision: GateDecision) => Promise<void>;
   onCreateSchedule: (payload: CreateSchedulePayload) => Promise<boolean>;
   onCancelSchedule: (scheduleId: string) => Promise<void>;
@@ -92,6 +101,7 @@ export function SessionWorkspace({
   const [mobileTab, setMobileTab] = useState<'chat' | 'visualize'>('chat');
   const [showActions, setShowActions] = useState(false);
   const [showSchedules, setShowSchedules] = useState(false);
+  const [showMediaDrawer, setShowMediaDrawer] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -208,6 +218,15 @@ export function SessionWorkspace({
             sleepInhibited={sleepInhibited}
             onWakeDesktop={onWakeDesktop}
           />
+
+          <button
+            type="button"
+            onClick={() => setShowMediaDrawer(true)}
+            title="View all media & files in this session"
+            className="min-h-[36px] px-2.5 rounded-xl bg-slate-900 border border-slate-700 hover:border-indigo-500 text-xs font-semibold text-slate-200"
+          >
+            📎 Files
+          </button>
 
           <button
             type="button"
@@ -487,6 +506,12 @@ export function SessionWorkspace({
           }}
         />
       )}
+
+      <SessionMediaDrawer
+        sessionId={session.id}
+        open={showMediaDrawer}
+        onClose={() => setShowMediaDrawer(false)}
+      />
 
       {/* Action Confirmation Toast */}
       {toast && (

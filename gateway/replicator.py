@@ -11,6 +11,7 @@ import httpx
 import websockets
 
 from gateway.config import GatewayConfig
+from gateway.presign import hydrate_payload_media_urls
 from gateway.store import GatewayStore
 from gateway.transport import UpstreamTransport
 from gateway.tunnel import WorkerTunnel
@@ -220,7 +221,16 @@ class UpstreamReplicator:
             return
         if isinstance(frame.get("seq_id"), int):
             await self.store.upsert_event(frame)
-            self.store.broadcast(frame)
+            broadcast_frame = frame
+            if self.config.storage_public_url and self.config.storage_secret and frame.get("session_id"):
+                broadcast_frame = hydrate_payload_media_urls(
+                    frame,
+                    public_url=self.config.storage_public_url,
+                    secret=self.config.storage_secret,
+                    session_id=str(frame["session_id"]),
+                    ttl_sec=self.config.storage_presign_ttl_sec,
+                )
+            self.store.broadcast(broadcast_frame)
             if kind == "visualize_updated" and frame.get("session_id"):
                 task = asyncio.create_task(self.sync_viz_for_session(str(frame["session_id"])))
                 self._viz_tasks.add(task)

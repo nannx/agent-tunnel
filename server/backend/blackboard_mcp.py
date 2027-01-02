@@ -107,6 +107,36 @@ def build_mcp_tools_spec(
         },
     },
     {
+        "name": "board_publish_media",
+        "description": (
+            "Publish a generated image, video, audio clip, PDF, chart, or downloadable file to the "
+            "user's Chat timeline and storage tier. Returns signed `url`, `thumb_url`, `poster_url`, "
+            "and `download_url` that can also be embedded directly in `Visualize` HTML via <img> or <video>."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "caller": {"type": "string", "description": "Your agent id (e.g. agy, codex, deepseek)"},
+                "source_path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Absolute path or path relative to your workspace / AGENT_TUNNEL_OUTPUT_DIR",
+                },
+                "caption": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "Optional short human-readable caption shown beneath the media card",
+                },
+                "post_to_chat": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When true (default), renders an inline media/file card in Chat immediately",
+                },
+            },
+            "required": ["source_path"],
+        },
+    },
+    {
         "name": "board_invoke_subagent",
         "description": (
             "Invoke or spawn a peer subagent inside this isolated session and delegate a task to it. "
@@ -349,6 +379,7 @@ class ScopedBlackboardMCP:
         on_schedule_wakeup: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         on_list_schedules: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         on_cancel_schedule: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        on_publish_media: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self.store = store
         self.settings = settings
@@ -360,6 +391,7 @@ class ScopedBlackboardMCP:
         self.on_schedule_wakeup = on_schedule_wakeup
         self.on_list_schedules = on_list_schedules
         self.on_cancel_schedule = on_cancel_schedule
+        self.on_publish_media = on_publish_media
         self._tool_handlers: dict[
             str, Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
         ] = {
@@ -368,6 +400,7 @@ class ScopedBlackboardMCP:
             "board_reserve_paths": self._tool_reserve_paths,
             "board_release_paths": self._tool_release_paths,
             "board_publish_artifact": self._tool_publish_artifact,
+            "board_publish_media": self._tool_publish_media,
             "board_invoke_subagent": self._tool_invoke_subagent,
             "board_steer_peer": self._tool_steer_peer,
             "board_update_visualize": self._tool_update_visualize,
@@ -561,6 +594,17 @@ class ScopedBlackboardMCP:
         )
         await self._emit_board_event(session_id, item)
         return {"ok": True, "artifact": item.model_dump()}
+
+    async def _tool_publish_media(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.on_publish_media is None:
+            raise RuntimeError("Media publishing is not enabled on this server")
+        return await self.on_publish_media(
+            session_id,
+            caller=str(args.get("caller") or "agent"),
+            source_path=str(args["source_path"]),
+            caption=str(args.get("caption") or ""),
+            post_to_chat=bool(args.get("post_to_chat", True)),
+        )
 
     async def _tool_invoke_subagent(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
         if self.on_invoke_subagent is None:

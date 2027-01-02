@@ -114,6 +114,11 @@ pub struct GatewayConfig {
     pub state_dir: PathBuf,
     pub client_dist_dir: Option<PathBuf>,
     pub ntfy_base_url: Option<String>,
+    pub storage_public_url: String,
+    pub storage_lan_url: String,
+    pub storage_secret: String,
+    pub storage_presign_ttl_sec: u64,
+    pub storage_max_upload_mb: u64,
 }
 
 impl Default for GatewayConfig {
@@ -142,6 +147,11 @@ impl Default for GatewayConfig {
             state_dir: default_state_dir(),
             client_dist_dir: None,
             ntfy_base_url: None,
+            storage_public_url: String::new(),
+            storage_lan_url: String::new(),
+            storage_secret: String::new(),
+            storage_presign_ttl_sec: 3600,
+            storage_max_upload_mb: 500,
         }
     }
 }
@@ -150,6 +160,17 @@ impl GatewayConfig {
     pub fn normalize(mut self) -> Self {
         self.upstream_url = self.upstream_url.trim().trim_end_matches('/').to_string();
         self.public_url = self.public_url.trim().trim_end_matches('/').to_string();
+        self.storage_public_url = self
+            .storage_public_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        self.storage_lan_url = self
+            .storage_lan_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        self.storage_secret = self.storage_secret.trim().to_string();
         self.gateway_token = self
             .gateway_token
             .map(|t| t.trim().to_string())
@@ -236,6 +257,11 @@ impl GatewayConfig {
             state_dir,
             client_dist_dir,
             ntfy_base_url: if ntfy_raw.is_empty() { None } else { Some(ntfy_raw) },
+            storage_public_url: first_env(&["GATEWAY_STORAGE_PUBLIC_URL"]),
+            storage_lan_url: first_env(&["GATEWAY_STORAGE_LAN_URL"]),
+            storage_secret: first_env(&["GATEWAY_STORAGE_SECRET"]),
+            storage_presign_ttl_sec: to_usize(&first_env(&["GATEWAY_STORAGE_PRESIGN_TTL_SEC"]), 3600) as u64,
+            storage_max_upload_mb: to_usize(&first_env(&["GATEWAY_STORAGE_MAX_UPLOAD_MB"]), 500) as u64,
         }
         .normalize()
     }

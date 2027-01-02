@@ -67,10 +67,18 @@ class GatewayConfig:
     )
     client_dist_dir: Path | None = None
     ntfy_base_url: str | None = None
+    storage_public_url: str = ""
+    storage_lan_url: str = ""
+    storage_secret: str = ""
+    storage_presign_ttl_sec: int = 3600
+    storage_max_upload_mb: int = 500
 
     def __post_init__(self) -> None:
         self.upstream_url = (self.upstream_url or "").strip().rstrip("/")
         self.public_url = (self.public_url or "").strip().rstrip("/")
+        self.storage_public_url = (self.storage_public_url or "").strip().rstrip("/")
+        self.storage_lan_url = (self.storage_lan_url or "").strip().rstrip("/")
+        self.storage_secret = (self.storage_secret or "").strip()
         self.state_dir = Path(self.state_dir).expanduser()
         if self.client_dist_dir is not None:
             self.client_dist_dir = Path(self.client_dist_dir).expanduser()
@@ -139,4 +147,9 @@ class GatewayConfig:
             state_dir=state_dir,
             client_dist_dir=Path(client_dist_raw).expanduser() if client_dist_raw else None,
             ntfy_base_url=_first_env("GATEWAY_NTFY_BASE_URL") or None,
+            storage_public_url=_first_env("GATEWAY_STORAGE_PUBLIC_URL"),
+            storage_lan_url=_first_env("GATEWAY_STORAGE_LAN_URL"),
+            storage_secret=_first_env("GATEWAY_STORAGE_SECRET"),
+            storage_presign_ttl_sec=_to_int(_first_env("GATEWAY_STORAGE_PRESIGN_TTL_SEC") or None, 3600),
+            storage_max_upload_mb=_to_int(_first_env("GATEWAY_STORAGE_MAX_UPLOAD_MB") or None, 500),
         )

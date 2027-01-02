@@ -323,7 +323,24 @@ impl UpstreamReplicator {
         }
         if frame.get("seq_id").and_then(|v| v.as_i64()).is_some() {
             let _ = self.store.upsert_event(&frame).await;
-            self.store.broadcast(frame.clone());
+            let out_frame = if !self.config.storage_public_url.is_empty()
+                && !self.config.storage_secret.is_empty()
+            {
+                let sid = frame
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                crate::presign::hydrate_payload_media(
+                    &frame,
+                    &self.config.storage_public_url,
+                    &self.config.storage_secret,
+                    sid,
+                    self.config.storage_presign_ttl_sec,
+                )
+            } else {
+                frame.clone()
+            };
+            self.store.broadcast(out_frame);
             if kind == "visualize_updated" {
                 if let Some(sid) = frame.get("session_id").and_then(|v| v.as_str()) {
                     self.spawn_viz_sync(sid.to_string());

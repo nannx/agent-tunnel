@@ -1,6 +1,6 @@
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, RawQuery, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
+use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
@@ -9,9 +9,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::presign::{
+    hydrate_media_item, is_safe_inline_mime, is_safe_segment, presign_blob_get, presign_upload,
+    sanitize_filename,
+};
 use crate::routes::context::{
     json_error, parse_json_object_or_empty, sanitize_power_payload, validate_path_id,
-    GatewayContext, VISUALIZE_CSP,
+    GatewayContext,
 };
 use crate::store::now_unix_f64;
 
@@ -58,6 +62,25 @@ pub fn build_sessions_router() -> Router<GatewayContext> {
         .route("/api/v1/sessions/{session_id}/agents", post(add_agent))
         .route("/api/v1/sessions/{session_id}/land", post(land_session))
         .route("/api/v1/sessions/{session_id}/merge-slice", post(merge_slice))
+        .route(
+            "/api/v1/sessions/{session_id}/media/presign",
+            post(presign_media_upload),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/media/sign-urls",
+            post(sign_media_urls),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/media",
+            get(list_session_media),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/media/upload",
+            post(upload_media_forward)
+                .put(upload_media_forward)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route("/s/{session_id}/media/{media_id}", get(redirect_session_media))
 }
 
 fn staged_chat_entries(session_id: &str, pending: &[Value]) -> Vec<Value> {
@@ -216,6 +239,22 @@ async fn session_detail(
                                 entries.extend(staged_entries.clone());
                             }
                         }
+                        if ctx.storage_configured() {
+                            if let Some(entries) =
+                                obj.get_mut("chat_entries").and_then(|v| v.as_array_mut())
+                            {
+                                for entry in entries.iter_mut() {
+                                    *entry = ctx.hydrate_media_value(&session_id, entry);
+                                }
+                            }
+                            if let Some(evts) =
+                                obj.get_mut("events").and_then(|v| v.as_array_mut())
+                            {
+                                for ev in evts.iter_mut() {
+                                    *ev = ctx.hydrate_media_value(&session_id, ev);
+                                }
+                            }
+                        }
                         obj.insert("pending_commands".to_string(), json!(pending));
                         obj.insert("gateway".to_string(), ctx.worker_fsm.snapshot());
                     }
@@ -226,9 +265,17 @@ async fn session_detail(
     }
 
     let mut chat_entries = ctx.store.get_recent_chat_entries(&session_id, 500).await;
-    let events = ctx.store.get_events_since(0, Some(&session_id), 1000).await;
+    let mut events = ctx.store.get_events_since(0, Some(&session_id), 1000).await;
     let versions = ctx.store.list_viz_versions(&session_id).await;
     chat_entries.extend(staged_entries);
+    if ctx.storage_configured() {
+        for entry in chat_entries.iter_mut() {
+            *entry = ctx.hydrate_media_value(&session_id, entry);
+        }
+        for ev in events.iter_mut() {
+            *ev = ctx.hydrate_media_value(&session_id, ev);
+        }
+    }
 
     if mirror.is_none() && chat_entries.is_empty() && events.is_empty() && pending.is_empty() {
         return json_error(StatusCode::NOT_FOUND, "Session not found");
@@ -558,7 +605,7 @@ async fn serve_viz_asset(
                         .unwrap_or_else(|_| HeaderValue::from_static("text/html")),
                 );
             if is_html {
-                builder = builder.header(CONTENT_SECURITY_POLICY, VISUALIZE_CSP);
+                builder = builder.header(CONTENT_SECURITY_POLICY, ctx.visualize_csp());
             }
             return builder
                 .body(Body::from(up.body))
@@ -579,7 +626,7 @@ async fn serve_viz_asset(
                 .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
         );
     if is_html {
-        builder = builder.header(CONTENT_SECURITY_POLICY, VISUALIZE_CSP);
+        builder = builder.header(CONTENT_SECURITY_POLICY, ctx.visualize_csp());
     }
     builder
         .body(Body::from(data))
@@ -652,12 +699,17 @@ async fn create_session(
         "updated_at": now,
     });
     let _ = ctx.store.upsert_provisional_session(&provisional).await;
-    let staged_meta = json!({
+    let mut staged_meta = json!({
         "entry_type": "user_prompt",
         "text": prompt_str,
         "is_initial": true,
         "target": "@session",
     });
+    if let Some(atts) = body.get("attachments").filter(|v| v.is_array()) {
+        if let Some(m) = staged_meta.as_object_mut() {
+            m.insert("attachments".to_string(), atts.clone());
+        }
+    }
     match ctx
         .outbox
         .enqueue_and_stage(
@@ -697,12 +749,17 @@ async fn steer_session(
         return r;
     }
     let body = parse_json_object_or_empty(&body_bytes);
-    let staged_meta = json!({
+    let mut staged_meta = json!({
         "entry_type": "user_prompt",
         "target": body.get("target").and_then(|v| v.as_str()).unwrap_or("@session"),
         "text": body.get("text").and_then(|v| v.as_str()).unwrap_or(""),
         "hard_interrupt": body.get("hard_interrupt").and_then(|v| v.as_bool()).unwrap_or(false),
     });
+    if let Some(atts) = body.get("attachments").filter(|v| v.is_array()) {
+        if let Some(m) = staged_meta.as_object_mut() {
+            m.insert("attachments".to_string(), atts.clone());
+        }
+    }
     ctx.forward_or_stage(
         "POST",
         &format!("/api/v1/sessions/{session_id}/steer"),
@@ -1015,4 +1072,508 @@ async fn merge_slice(
         "merge_slice",
     )
     .await
+}
+
+async fn presign_media_upload(
+    State(ctx): State<GatewayContext>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    body_bytes: Bytes,
+) -> Response {
+    if let Err(r) = ctx.verify_client(&headers) {
+        return r;
+    }
+    if let Err(r) = validate_path_id(&session_id) {
+        return r;
+    }
+    if !ctx.storage_configured() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Storage tier is not configured");
+    }
+    let body = parse_json_object_or_empty(&body_bytes);
+    let filename = body
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .unwrap_or("file.bin");
+    let size_bytes = body
+        .get("size_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let explicit_id = body.get("media_id").and_then(|v| v.as_str());
+    let force_chunked = body
+        .get("force_chunked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_bytes = ctx.cfg.storage_max_upload_mb.max(1).saturating_mul(1024 * 1024);
+
+    match presign_upload(
+        &ctx.cfg.storage_public_url,
+        &ctx.cfg.storage_secret,
+        &session_id,
+        filename,
+        size_bytes,
+        max_bytes,
+        ctx.cfg.storage_presign_ttl_sec,
+        explicit_id,
+        force_chunked,
+    ) {
+        Ok(res) => Json(res).into_response(),
+        Err(msg) => json_error(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn sign_media_urls(
+    State(ctx): State<GatewayContext>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    body_bytes: Bytes,
+) -> Response {
+    if let Err(r) = ctx.verify_client(&headers) {
+        return r;
+    }
+    if let Err(r) = validate_path_id(&session_id) {
+        return r;
+    }
+    if !ctx.storage_configured() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Storage tier is not configured");
+    }
+    let body = parse_json_object_or_empty(&body_bytes);
+    let signed: Vec<Value> = body
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|v| v.is_object())
+                .map(|it| {
+                    hydrate_media_item(
+                        it,
+                        &ctx.cfg.storage_public_url,
+                        &ctx.cfg.storage_secret,
+                        &session_id,
+                        ctx.cfg.storage_presign_ttl_sec,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(json!({ "session_id": session_id, "items": signed })).into_response()
+}
+
+async fn list_session_media(
+    State(ctx): State<GatewayContext>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    if let Err(r) = ctx.verify_client(&headers) {
+        return r;
+    }
+    if let Err(r) = validate_path_id(&session_id) {
+        return r;
+    }
+    if let Some(up) = ctx
+        .try_upstream_get(&format!("/api/v1/sessions/{session_id}/media"), "", 5.0, None)
+        .await
+    {
+        if up.status == 200 {
+            if let Ok(mut data) = up.json() {
+                if ctx.storage_configured() {
+                    if let Some(items) = data.get_mut("items").and_then(|v| v.as_array_mut()) {
+                        for it in items.iter_mut() {
+                            *it = hydrate_media_item(
+                                it,
+                                &ctx.cfg.storage_public_url,
+                                &ctx.cfg.storage_secret,
+                                &session_id,
+                                ctx.cfg.storage_presign_ttl_sec,
+                            );
+                        }
+                    }
+                }
+                return Json(data).into_response();
+            }
+        }
+    }
+    let entries = ctx.store.get_recent_chat_entries(&session_id, 500).await;
+    let mut seen: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    for ev in entries {
+        let Some(raw) = ev.get("raw_payload").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for key in ["attachments", "media"] {
+            let Some(val) = raw.get(key) else { continue };
+            let slice: Vec<&Value> = if let Some(arr) = val.as_array() {
+                arr.iter().collect()
+            } else if val.is_object() {
+                vec![val]
+            } else {
+                Vec::new()
+            };
+            for it in slice {
+                if let Some(mid) = it
+                    .get("media_id")
+                    .or_else(|| it.get("id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let hydrated = if ctx.storage_configured() {
+                        hydrate_media_item(
+                            it,
+                            &ctx.cfg.storage_public_url,
+                            &ctx.cfg.storage_secret,
+                            &session_id,
+                            ctx.cfg.storage_presign_ttl_sec,
+                        )
+                    } else {
+                        it.clone()
+                    };
+                    seen.insert(mid.to_string(), hydrated);
+                }
+            }
+        }
+    }
+    let items: Vec<Value> = seen.into_values().collect();
+    Json(json!({ "session_id": session_id, "items": items })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct UploadForwardQuery {
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    media_id: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+}
+
+/// Uniform UI -> Gateway -> Storage Tier streaming upload forwarder (O(1) RAM on Pi, zero Pi disk).
+async fn upload_media_forward(
+    State(ctx): State<GatewayContext>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(q): Query<UploadForwardQuery>,
+    body: Body,
+) -> Response {
+    if let Err(r) = ctx.verify_client(&headers) {
+        return r;
+    }
+    if let Err(r) = validate_path_id(&session_id) {
+        return r;
+    }
+    if !ctx.storage_configured() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Storage tier is not configured");
+    }
+
+    let media_id = match q.media_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(m) if is_safe_segment(m) => m.to_string(),
+        Some(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid media_id"),
+        None => format!("med_{}", &Uuid::new_v4().simple().to_string()[..12]),
+    };
+    let safe_name = sanitize_filename(if q.filename.is_empty() {
+        "file.bin"
+    } else {
+        &q.filename
+    });
+    let ct_hint = q
+        .mime_type
+        .as_deref()
+        .or_else(|| headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()))
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    let admin_base = if !ctx.cfg.storage_lan_url.is_empty() {
+        &ctx.cfg.storage_lan_url
+    } else {
+        &ctx.cfg.storage_public_url
+    };
+    let storage_url = format!(
+        "{}/v1/admin/blobs/{session_id}/in/{media_id}",
+        admin_base.trim_end_matches('/')
+    );
+    let req_body = reqwest::Body::wrap_stream(body.into_data_stream());
+    let client = reqwest::Client::new();
+    let resp = match client
+        .put(&storage_url)
+        .header("X-Storage-Token", &ctx.cfg.storage_secret)
+        .body(req_body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                &format!("Storage tier unreachable: {e}"),
+            );
+        }
+    };
+
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let raw_bytes = resp.bytes().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = String::from_utf8_lossy(&raw_bytes);
+        return json_error(status, &format!("Storage tier error: {msg}"));
+    }
+    let stored: Value = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| json!({}));
+    let size_bytes = stored
+        .get("size_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let sha256 = stored
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let signed_get = presign_blob_get(
+        &ctx.cfg.storage_public_url,
+        &ctx.cfg.storage_secret,
+        &session_id,
+        "in",
+        &media_id,
+        &ct_hint,
+        if is_safe_inline_mime(&ct_hint) {
+            "inline"
+        } else {
+            "attachment"
+        },
+        &safe_name,
+        ctx.cfg.storage_presign_ttl_sec,
+    );
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "media_id": media_id,
+            "session_id": session_id,
+            "bucket": "in",
+            "filename": safe_name,
+            "mime_type": ct_hint,
+            "size_bytes": size_bytes,
+            "sha256": sha256,
+            "url": signed_get,
+            "embed_url": format!("/s/{session_id}/media/{media_id}"),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct MediaRedirectQuery {
+    #[serde(default)]
+    variant: String,
+    #[serde(default)]
+    download: bool,
+    #[serde(default)]
+    bucket: String,
+    #[serde(default)]
+    ct: String,
+    #[serde(default, rename = "fn")]
+    filename: String,
+}
+
+/// Stable non-expiring media route for Chat & Visualize HTML -> 307 redirect to freshly signed Storage URL.
+async fn redirect_session_media(
+    State(ctx): State<GatewayContext>,
+    headers: HeaderMap,
+    Path((session_id, media_id)): Path<(String, String)>,
+    Query(q): Query<MediaRedirectQuery>,
+) -> Response {
+    if let Err(r) = ctx.verify_client(&headers) {
+        return r;
+    }
+    if let Err(r) = validate_path_id(&session_id) {
+        return r;
+    }
+    if !is_safe_segment(&media_id) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid media_id");
+    }
+    if !ctx.storage_configured() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Storage tier is not configured");
+    }
+
+    // Look up metadata from mirrored chat entries (zero Desktop wake!)
+    let mut found_bucket = String::new();
+    let mut found_ct = String::new();
+    let mut found_fn = String::new();
+    let mut has_web_video = false;
+    let entries = ctx.store.get_recent_chat_entries(&session_id, 500).await;
+    'outer: for ev in entries.iter().rev() {
+        let Some(raw) = ev.get("raw_payload").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for key in ["media", "attachments"] {
+            let Some(val) = raw.get(key) else { continue };
+            let items: Vec<&Value> = if let Some(arr) = val.as_array() {
+                arr.iter().collect()
+            } else if val.is_object() {
+                vec![val]
+            } else {
+                Vec::new()
+            };
+            for it in items {
+                let id_match = it
+                    .get("media_id")
+                    .or_else(|| it.get("id"))
+                    .and_then(|v| v.as_str())
+                    == Some(media_id.as_str());
+                if id_match {
+                    let dir = it.get("direction").and_then(|v| v.as_str()).unwrap_or("");
+                    found_bucket = it
+                        .get("bucket")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(if dir == "output" { "out" } else { "in" })
+                        .to_string();
+                    found_ct = it
+                        .get("mime_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    found_fn = it
+                        .get("filename")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    has_web_video = it
+                        .get("has_web_video")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    // If not yet in local mirror and Desktop is online, query Desktop media metadata once
+    if found_ct.is_empty() && ctx.is_online() {
+        if let Some(up) = ctx
+            .try_upstream_get(&format!("/api/v1/sessions/{session_id}/media"), "", 3.0, None)
+            .await
+        {
+            if up.status == 200 {
+                if let Ok(data) = up.json() {
+                    if let Some(arr) = data.get("items").and_then(|v| v.as_array()) {
+                        for it in arr {
+                            let id_match = it
+                                .get("media_id")
+                                .or_else(|| it.get("id"))
+                                .and_then(|v| v.as_str())
+                                == Some(media_id.as_str());
+                            if id_match {
+                                let dir = it.get("direction").and_then(|v| v.as_str()).unwrap_or("");
+                                found_bucket = it
+                                    .get("bucket")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(if dir == "output" { "out" } else { "in" })
+                                    .to_string();
+                                found_ct = it
+                                    .get("mime_type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                found_fn = it
+                                    .get("filename")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                has_web_video = it
+                                    .get("has_web_video")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let variant = q.variant.trim().to_ascii_lowercase();
+    let (target_bucket, target_id, target_ct, target_fn, target_disp) = match variant.as_str() {
+        "thumb" => (
+            "derived".to_string(),
+            format!("{media_id}.thumb"),
+            "image/webp".to_string(),
+            format!("{media_id}.webp"),
+            "inline",
+        ),
+        "poster" => (
+            "derived".to_string(),
+            format!("{media_id}.poster"),
+            "image/webp".to_string(),
+            format!("{media_id}.poster.webp"),
+            "inline",
+        ),
+        "web" => (
+            "derived".to_string(),
+            format!("{media_id}.web"),
+            "video/mp4".to_string(),
+            if !found_fn.is_empty() {
+                found_fn
+            } else {
+                format!("{media_id}.mp4")
+            },
+            if q.download { "attachment" } else { "inline" },
+        ),
+        _ => {
+            if !q.download && has_web_video && found_ct.starts_with("video/") {
+                (
+                    "derived".to_string(),
+                    format!("{media_id}.web"),
+                    "video/mp4".to_string(),
+                    if !found_fn.is_empty() {
+                        found_fn
+                    } else {
+                        format!("{media_id}.mp4")
+                    },
+                    "inline",
+                )
+            } else {
+                let b = if matches!(q.bucket.as_str(), "in" | "out" | "derived") {
+                    q.bucket.clone()
+                } else if !found_bucket.is_empty() {
+                    found_bucket
+                } else {
+                    "out".to_string()
+                };
+                let ct = if !found_ct.is_empty() {
+                    found_ct
+                } else if !q.ct.is_empty() {
+                    q.ct.clone()
+                } else {
+                    "application/octet-stream".to_string()
+                };
+                let fn_name = if !found_fn.is_empty() {
+                    found_fn
+                } else if !q.filename.is_empty() {
+                    q.filename.clone()
+                } else {
+                    format!("{media_id}.bin")
+                };
+                let disp = if !q.download && is_safe_inline_mime(&ct) {
+                    "inline"
+                } else {
+                    "attachment"
+                };
+                (b, media_id.clone(), ct, fn_name, disp)
+            }
+        }
+    };
+
+    let signed = presign_blob_get(
+        &ctx.cfg.storage_public_url,
+        &ctx.cfg.storage_secret,
+        &session_id,
+        &target_bucket,
+        &target_id,
+        &target_ct,
+        target_disp,
+        &target_fn,
+        ctx.cfg.storage_presign_ttl_sec,
+    );
+
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(LOCATION, signed)
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

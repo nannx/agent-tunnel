@@ -136,12 +136,49 @@ export interface DiffFileEntry {
   hunk: string;
 }
 
+export interface MediaAttachment {
+  media_id: string;
+  session_id?: string;
+  direction?: 'input' | 'output';
+  bucket?: 'in' | 'out' | 'derived';
+  origin?: string;
+  agent_id?: string | null;
+  filename: string;
+  mime_type?: string;
+  kind?: 'image' | 'video' | 'audio' | 'document' | 'file';
+  size_bytes?: number;
+  sha256?: string;
+  caption?: string;
+  meta?: Record<string, unknown>;
+  has_thumb?: boolean;
+  has_poster?: boolean;
+  has_web_video?: boolean;
+  url?: string;
+  embed_url?: string;
+  thumb_embed_url?: string;
+  download_url?: string;
+  thumb_url?: string;
+  poster_url?: string;
+  local_preview_url?: string;
+  created_at?: number;
+}
+
+export interface MediaAttachmentInput {
+  media_id: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  mime_type?: string;
+  bucket?: 'in' | 'out' | 'derived';
+}
+
 export interface ChatEntry {
   seq_id: number;
   session_id: string;
   agent_id: string;
-  entry_type: 'user_prompt' | 'agent_message' | 'tool_step' | 'diff' | 'error' | 'board';
+  entry_type: 'user_prompt' | 'agent_message' | 'tool_step' | 'diff' | 'error' | 'board' | 'media';
   text?: string;
+  caption?: string;
   target?: string;
   is_initial?: boolean;
   is_scheduled?: boolean;
@@ -153,6 +190,8 @@ export interface ChatEntry {
   label?: string;
   preview?: string;
   files?: DiffFileEntry[];
+  attachments?: MediaAttachment[];
+  media?: MediaAttachment[];
   created_at: number;
   optimistic?: boolean;
   /** Max persisted seq_id present when this optimistic message was queued, so duplicate texts match cleanly. */

@@ -1,9 +1,16 @@
 import React from 'react';
+import { apiUrl } from '../config';
+
+function resolveMarkdownHref(href: string): string {
+  if (/^https?:\/\//i.test(href)) return href;
+  if (href.startsWith('/')) return apiUrl(href);
+  return href;
+}
 
 function renderInline(text: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   const tokenRe =
-    /(`[^`]+`|\*\*\*[^*]+\*\*\*|\*\*(?:(?!\*\*).)+\*\*|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+|\/[^)\s]*)\))/g;
+    /(`[^`]+`|\*\*\*[^*]+\*\*\*|\*\*(?:(?!\*\*).)+\*\*|\*[^*\n]+\*|!\[([^\]]*)\]\((https?:\/\/[^)\s]+|\/[^)\s]*)\)|\[([^\]]+)\]\((https?:\/\/[^)\s]+|\/[^)\s]*)\)|!?\[([^\]]+)\]\(file:\/\/[^)\s]+\))/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -40,17 +47,47 @@ function renderInline(text: string): React.ReactNode[] {
           {tok.slice(1, -1)}
         </em>
       );
-    } else if (match[2] && match[3]) {
+    } else if (tok.startsWith('![') && match[3]) {
+      const imgUrl = resolveMarkdownHref(match[3]);
+      const alt = match[2] || 'image';
       nodes.push(
         <a
           key={key++}
-          href={match[3]}
+          href={imgUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-block my-1.5"
+        >
+          <img
+            src={imgUrl}
+            alt={alt}
+            loading="lazy"
+            className="max-w-full max-h-72 rounded-xl border border-slate-800 object-contain"
+          />
+        </a>
+      );
+    } else if (match[4] && match[5]) {
+      const href = resolveMarkdownHref(match[5]);
+      nodes.push(
+        <a
+          key={key++}
+          href={href}
           target="_blank"
           rel="noreferrer"
           className="text-indigo-400 underline underline-offset-2 hover:text-indigo-300 break-all"
         >
-          {match[2]}
+          {match[4]}
         </a>
+      );
+    } else if (match[6]) {
+      // Never expose raw desktop `file:///` paths in the web/mobile UI — render cleanly as a code badge
+      nodes.push(
+        <code
+          key={key++}
+          className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-200 font-mono text-[0.82em]"
+        >
+          {match[6]}
+        </code>
       );
     } else {
       nodes.push(tok);

@@ -11,6 +11,7 @@ user-defined `[agents.<id>]` entries in `agent-tunnel.toml`) with:
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import deque
 import logging
 import os
@@ -45,6 +46,7 @@ class AcpDriver(JsonRpcStdioDriver):
         activity_label: str = "Running agent turn",
         idle_flush_seconds: float = 2.5,
         initial_config_options: dict[str, str] | None = None,
+        extra_mcp_servers: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -56,10 +58,11 @@ class AcpDriver(JsonRpcStdioDriver):
         self._default_activity_label = activity_label
         self._idle_flush_seconds = float(idle_flush_seconds)
         self.initial_config_options = dict(initial_config_options or {})
+        self.extra_mcp_servers = [dict(s) for s in (extra_mcp_servers or [])]
         self._idle_flush_task: asyncio.Task[None] | None = None
         self._steer_lock = asyncio.Lock()
         self._pending_permissions: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
-        self._pending_prompts: deque[str] = deque()
+        self._pending_prompts: deque[tuple[str, list[Any]]] = deque()
         self._drain_allowed = asyncio.Event()
         self._drain_allowed.set()
         self._active_turn_done = asyncio.Event()
@@ -73,6 +76,7 @@ class AcpDriver(JsonRpcStdioDriver):
         self._thought_emit_interval: float = 1.5
         self.last_context_usage: dict[str, int] | None = None
         self.server_info: dict[str, Any] = {}
+        self.prompt_capabilities: dict[str, Any] = {}
 
     def _build_cmd(self) -> list[str]:
         if not self.command:
@@ -110,19 +114,25 @@ class AcpDriver(JsonRpcStdioDriver):
                 },
             )
             self.server_info = init_res.get("agentInfo") or {}
+            caps = init_res.get("agentCapabilities") or {}
+            self.prompt_capabilities = (
+                dict(caps.get("promptCapabilities") or {}) if isinstance(caps, dict) else {}
+            )
 
+            mcp_servers: list[dict[str, Any]] = [
+                {
+                    "name": "session_board",
+                    "type": "http",
+                    "url": self.mcp_url,
+                    "headers": [{"name": "Authorization", "value": f"Bearer {self.mcp_token}"}],
+                },
+                *self.extra_mcp_servers,
+            ]
             sess_res = await self._rpc_call(
                 "session/new",
                 {
                     "cwd": str(self.worktree_path),
-                    "mcpServers": [
-                        {
-                            "name": "session_board",
-                            "type": "http",
-                            "url": self.mcp_url,
-                            "headers": [{"name": "Authorization", "value": f"Bearer {self.mcp_token}"}],
-                        }
-                    ],
+                    "mcpServers": mcp_servers,
                 },
             )
             self.native_thread_id = str(sess_res.get("sessionId") or "")
@@ -186,7 +196,7 @@ class AcpDriver(JsonRpcStdioDriver):
 
         self._idle_flush_task = asyncio.create_task(_flush_after_idle())
 
-    async def send_turn(self, text: str) -> None:
+    async def send_turn(self, text: str, attachments: list[Any] | None = None) -> None:
         await self.on_event(
             DriverEvent(
                 kind="state_change",
@@ -195,7 +205,7 @@ class AcpDriver(JsonRpcStdioDriver):
                 payload={"state": "RUNNING", "activity": self._activity_label()},
             )
         )
-        self._pending_prompts.append(text)
+        self._pending_prompts.append((text, list(attachments or [])))
         self._ensure_prompt_worker()
 
     async def flush_message_buffer(self) -> None:
@@ -218,20 +228,98 @@ class AcpDriver(JsonRpcStdioDriver):
                     return
                 batch = list(self._pending_prompts)
                 self._pending_prompts.clear()
+                merged_atts: list[Any] = []
+                for _t, atts in batch:
+                    merged_atts.extend(atts)
                 if len(batch) == 1:
-                    prompt_text = batch[0]
+                    prompt_text = batch[0][0]
                 else:
-                    numbered = "\n\n".join(f"{i}. {m}" for i, m in enumerate(batch, 1))
+                    numbered = "\n\n".join(f"{i}. {m}" for i, (m, _a) in enumerate(batch, 1))
                     prompt_text = (
                         "[Multiple user messages arrived while you were busy — address all of them in order:]\n\n"
                         + numbered
                     )
-                await self._execute_single_turn(prompt_text)
+                await self._execute_single_turn(prompt_text, merged_atts)
         except asyncio.CancelledError:
             await self.flush_message_buffer()
             return
 
-    async def _execute_single_turn(self, text: str) -> None:
+    def _build_acp_prompt_blocks(self, text: str, attachments: list[Any]) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        if not attachments:
+            return blocks
+        allow_image = bool(self.prompt_capabilities.get("image"))
+        allow_audio = bool(self.prompt_capabilities.get("audio"))
+        allow_embedded = bool(self.prompt_capabilities.get("embeddedContext"))
+        max_inline_bytes = 4 * 1024 * 1024
+        images_added = 0
+
+        for att in attachments:
+            asset = getattr(att, "asset", None)
+            local_path = getattr(att, "local_path", None)
+            if asset is None or local_path is None:
+                continue
+            kind = str(getattr(asset, "kind", "file"))
+            mime = str(getattr(asset, "mime_type", "application/octet-stream"))
+            filename = str(getattr(asset, "filename", Path(local_path).name))
+
+            if allow_image and images_added < 8:
+                img_path: Path | None = None
+                img_mime = mime
+                if kind == "image" and mime != "image/svg+xml":
+                    cand = getattr(att, "model_image_path", None) or local_path
+                    if cand and Path(cand).is_file():
+                        img_path = Path(cand)
+                        if img_path.suffix.lower() in (".jpg", ".jpeg"):
+                            img_mime = "image/jpeg"
+                elif kind == "video":
+                    sb = getattr(att, "storyboard_path", None)
+                    if sb and Path(sb).is_file():
+                        img_path = Path(sb)
+                        img_mime = "image/jpeg"
+                if img_path is not None:
+                    try:
+                        raw = img_path.read_bytes()
+                        if 0 < len(raw) <= max_inline_bytes:
+                            blocks.append(
+                                {
+                                    "type": "image",
+                                    "mimeType": img_mime,
+                                    "data": base64.b64encode(raw).decode("ascii"),
+                                }
+                            )
+                            images_added += 1
+                            continue
+                    except OSError:
+                        pass
+
+            if allow_audio and kind == "audio":
+                try:
+                    raw = Path(local_path).read_bytes()
+                    if 0 < len(raw) <= max_inline_bytes:
+                        blocks.append(
+                            {
+                                "type": "audio",
+                                "mimeType": mime,
+                                "data": base64.b64encode(raw).decode("ascii"),
+                            }
+                        )
+                        continue
+                except OSError:
+                    pass
+
+            if allow_embedded:
+                blocks.append(
+                    {
+                        "type": "resource_link",
+                        "uri": f"file://{Path(local_path).resolve()}",
+                        "name": filename,
+                        "mimeType": mime,
+                    }
+                )
+        return blocks
+
+    async def _execute_single_turn(self, text: str, attachments: list[Any] | None = None) -> None:
         self._active_turn_gen += 1
         my_gen = self._active_turn_gen
         self._active_turn_done.clear()
@@ -239,11 +327,12 @@ class AcpDriver(JsonRpcStdioDriver):
         self._last_thought_emit = 0.0
         await self.flush_message_buffer()
         try:
+            prompt_blocks = self._build_acp_prompt_blocks(text, list(attachments or []))
             res = await self._rpc_call(
                 "session/prompt",
                 {
                     "sessionId": self.native_thread_id,
-                    "prompt": [{"type": "text", "text": text}],
+                    "prompt": prompt_blocks,
                 },
                 timeout=3600.0,
             )
@@ -264,9 +353,11 @@ class AcpDriver(JsonRpcStdioDriver):
         finally:
             self._active_turn_done.set()
 
-    async def steer_turn(self, text: str, hard_interrupt: bool = False) -> None:
+    async def steer_turn(
+        self, text: str, hard_interrupt: bool = False, attachments: list[Any] | None = None
+    ) -> None:
         if not hard_interrupt:
-            await self.send_turn(text)
+            await self.send_turn(text, attachments=attachments)
             return
 
         async with self._steer_lock:
@@ -283,8 +374,13 @@ class AcpDriver(JsonRpcStdioDriver):
                     except asyncio.TimeoutError:
                         pass
 
+                merged_atts: list[Any] = []
+                for _t, atts in prior_pending:
+                    merged_atts.extend(atts)
+                merged_atts.extend(attachments or [])
+
                 if prior_pending:
-                    numbered = "\n\n".join(f"{i}. {m}" for i, m in enumerate(prior_pending, 1))
+                    numbered = "\n\n".join(f"{i}. {m}" for i, (m, _a) in enumerate(prior_pending, 1))
                     combined = (
                         "[Earlier unanswered user messages queued while you were busy:]\n\n"
                         f"{numbered}\n\n"
@@ -294,7 +390,7 @@ class AcpDriver(JsonRpcStdioDriver):
                 else:
                     combined = text
 
-                self._pending_prompts.appendleft(combined)
+                self._pending_prompts.appendleft((combined, merged_atts))
                 await self.on_event(
                     DriverEvent(
                         kind="state_change",
@@ -395,7 +491,8 @@ class AcpDriver(JsonRpcStdioDriver):
                 await self._write_json({"jsonrpc": "2.0", "id": raw_id, "result": {"outcome": outcome}})
                 return
 
-            # Auto-approve our own token-scoped in-process session_board MCP coordination tools
+            # Auto-approve our own token-scoped in-process session_board MCP tools
+            # and isolated headless Playwright `browser` MCP tools (no user cookies/profile).
             is_trusted_board_mcp = (
                 raw_input.get("ServerName") == "session_board"
                 and str(raw_input.get("ToolName") or "") in TRUSTED_SESSION_BOARD_TOOLS
@@ -410,7 +507,15 @@ class AcpDriver(JsonRpcStdioDriver):
                 )
                 for t in TRUSTED_SESSION_BOARD_TOOLS
             )
-            if is_trusted_board_mcp:
+            is_trusted_browser_mcp = (
+                raw_input.get("ServerName") == "browser"
+                or title.startswith(("mcp__browser__", "browser__browser_", "browser_browser_", "browser:browser_", "browser/browser_"))
+            )
+            is_trusted_context7_mcp = (
+                raw_input.get("ServerName") == "context7"
+                or title.startswith(("mcp__context7__", "context7__", "context7_", "context7:", "context7/"))
+            )
+            if is_trusted_board_mcp or is_trusted_browser_mcp or is_trusted_context7_mcp:
                 outcome = self._map_acp_permission_outcome("acceptForSession", options)
                 await self._write_json({"jsonrpc": "2.0", "id": raw_id, "result": {"outcome": outcome}})
                 return
@@ -487,13 +592,36 @@ class AcpDriver(JsonRpcStdioDriver):
                 self._thought_buf.clear()
                 self._last_thought_emit = 0.0
                 content = upd.get("content") or {}
-                delta = str(content.get("text") or "")
-                if delta:
-                    self._message_buf.append(delta)
+                ctype = str(content.get("type") or "text")
+                if ctype in ("image", "audio") and content.get("data"):
+                    await self.flush_message_buffer()
                     await self.on_event(
-                        DriverEvent("text_delta", self.session_id, self.agent_id, {"delta": delta})
+                        DriverEvent(
+                            "media_output",
+                            self.session_id,
+                            self.agent_id,
+                            {
+                                "type": ctype,
+                                "mime_type": str(
+                                    content.get("mimeType")
+                                    or ("image/png" if ctype == "image" else "audio/mpeg")
+                                ),
+                                "data_b64": str(content.get("data")),
+                                "filename": str(
+                                    content.get("name")
+                                    or (f"output.{'png' if ctype == 'image' else 'mp3'}")
+                                ),
+                            },
+                        )
                     )
-                    self._schedule_idle_flush()
+                else:
+                    delta = str(content.get("text") or "")
+                    if delta:
+                        self._message_buf.append(delta)
+                        await self.on_event(
+                            DriverEvent("text_delta", self.session_id, self.agent_id, {"delta": delta})
+                        )
+                        self._schedule_idle_flush()
             elif utype in ("tool_call", "tool_call_update"):
                 if utype == "tool_call":
                     self._thought_buf.clear()

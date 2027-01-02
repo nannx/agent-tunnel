@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, Response
 from gateway.auth import GatewayAuth
 from gateway.config import GatewayConfig
 from gateway.outbox import OutboxDrainer
+from gateway.presign import build_visualize_csp, hydrate_payload_media_urls
 from gateway.replicator import UpstreamReplicator
 from gateway.store import GatewayStore
 from gateway.transport import UpstreamTransport
@@ -76,6 +77,24 @@ class GatewayContext:
 
     def is_online(self) -> bool:
         return self.worker_fsm.state == "online"
+
+    @property
+    def storage_configured(self) -> bool:
+        return bool(self.cfg.storage_public_url and self.cfg.storage_secret)
+
+    def visualize_csp(self) -> str:
+        return build_visualize_csp(self.cfg.storage_public_url)
+
+    def hydrate_media_payload(self, session_id: str, payload: Any) -> Any:
+        if not self.storage_configured:
+            return payload
+        return hydrate_payload_media_urls(
+            payload,
+            public_url=self.cfg.storage_public_url,
+            secret=self.cfg.storage_secret,
+            session_id=session_id,
+            ttl_sec=self.cfg.storage_presign_ttl_sec,
+        )
 
     @staticmethod
     def sanitize_power_payload(power_obj: Any) -> Any:

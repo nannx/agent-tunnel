@@ -30,6 +30,7 @@ class OpenCodeAcpDriver(AcpDriver):
         # Settings.llama_model_name) > Settings > last-resort Qwen4 default.
         self.model = model or (settings.local_agent_model if settings else "Qwen4-35B-A3B")
         self.llm_backend = (settings.llm_backend if settings else "llama") or "llama"
+        self.vision_capable = bool(settings.local_llm_vision) if settings else False
         super().__init__(
             command=[opencode_bin, "acp", "--log-level", "warn"],
             extra_args=extra_args,
@@ -70,6 +71,10 @@ class OpenCodeAcpDriver(AcpDriver):
                             "name": f"{self.model} (Local)",
                             "tool_call": True,
                             "reasoning": True,
+                            "modalities": {
+                                "input": ["text", "image"] if self.vision_capable else ["text"],
+                                "output": ["text"],
+                            },
                             "limit": {
                                 "context": self.context_limit,
                                 "output": 16384,

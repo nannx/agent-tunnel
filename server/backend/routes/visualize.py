@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse, Response
 
-from backend.presentation.visualize_repo import VISUALIZE_CSP
+from backend.media import build_visualize_csp
 from backend.routes.context import ServerContext
 
 
@@ -72,7 +72,7 @@ def build_visualize_router(ctx: ServerContext) -> APIRouter:
         data, media_type = res
         headers = {"Cache-Control": "no-store"}
         if "text/html" in media_type:
-            headers["Content-Security-Policy"] = VISUALIZE_CSP
+            headers["Content-Security-Policy"] = build_visualize_csp(ctx.cfg.storage_public_url)
         return Response(content=data, media_type=media_type, headers=headers)
 
     return router

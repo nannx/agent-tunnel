@@ -250,7 +250,8 @@ export function useEventStream() {
       target: string,
       text: string,
       hardInterrupt: boolean,
-      commandId?: string
+      commandId?: string,
+      attachments?: import('../types').MediaAttachment[]
     ): number => {
       const tempId = -Date.now() - Math.floor(Math.random() * 1000);
       setChatBySession((prev) => {
@@ -268,6 +269,7 @@ export function useEventStream() {
           entry_type: 'user_prompt',
           target,
           text,
+          attachments: attachments && attachments.length > 0 ? attachments : undefined,
           hard_interrupt: hardInterrupt,
           created_at: Date.now() / 1000,
           optimistic: true,

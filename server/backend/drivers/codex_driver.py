@@ -24,12 +24,16 @@ class CodexAppServerDriver(JsonRpcStdioDriver):
         codex_bin: str,
         model: str | None = None,
         extra_args: list[str] | None = None,
+        env_overrides: dict[str, str] | None = None,
+        extra_allowed_roots: list[Any] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.codex_bin = codex_bin
         self.model = model
         self.extra_args = extra_args or []
+        self.env_overrides = dict(env_overrides or {})
+        self.extra_allowed_roots = list(extra_allowed_roots or [])
         self._pending_server_requests: dict[str, tuple[Any, str]] = {}
         self._active_turn_id: str | None = None
         self._message_buf: list[str] = []
@@ -46,7 +50,7 @@ class CodexAppServerDriver(JsonRpcStdioDriver):
             'mcp_servers.session_board.bearer_token_env_var="TUNNEL_MCP_TOKEN"',
             *self.extra_args,
         ]
-        env = {**os.environ, "TUNNEL_MCP_TOKEN": self.mcp_token}
+        env = {**os.environ, "TUNNEL_MCP_TOKEN": self.mcp_token, **self.env_overrides}
         await self._spawn_stdio_process(cmd, env)
 
         await self._rpc_call(
@@ -72,7 +76,26 @@ class CodexAppServerDriver(JsonRpcStdioDriver):
             )
         )
 
-    async def send_turn(self, text: str) -> None:
+    @staticmethod
+    def _build_codex_input(text: str, attachments: list[Any] | None = None) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        for att in attachments or []:
+            asset = getattr(att, "asset", None)
+            if asset is None:
+                continue
+            kind = str(getattr(asset, "kind", "file"))
+            mime = str(getattr(asset, "mime_type", ""))
+            if kind == "image" and mime != "image/svg+xml":
+                p = getattr(att, "model_image_path", None) or getattr(att, "local_path", None)
+                if p:
+                    items.append({"type": "localImage", "path": str(p)})
+            elif kind == "video":
+                sb = getattr(att, "storyboard_path", None)
+                if sb:
+                    items.append({"type": "localImage", "path": str(sb)})
+        return items
+
+    async def send_turn(self, text: str, attachments: list[Any] | None = None) -> None:
         await self.on_event(
             DriverEvent(
                 kind="state_change",
@@ -85,16 +108,18 @@ class CodexAppServerDriver(JsonRpcStdioDriver):
             "turn/start",
             {
                 "threadId": self.native_thread_id,
-                "input": [{"type": "text", "text": text}],
+                "input": self._build_codex_input(text, attachments),
             },
         )
         turn_obj = res.get("turn") or {}
         self._active_turn_id = turn_obj.get("id") or res.get("turnId")
 
-    async def steer_turn(self, text: str, hard_interrupt: bool = False) -> None:
+    async def steer_turn(
+        self, text: str, hard_interrupt: bool = False, attachments: list[Any] | None = None
+    ) -> None:
         if hard_interrupt:
             await self.interrupt_turn()
-            await self.send_turn(text)
+            await self.send_turn(text, attachments=attachments)
             return
         try:
             await self._rpc_call(
@@ -102,12 +127,12 @@ class CodexAppServerDriver(JsonRpcStdioDriver):
                 {
                     "threadId": self.native_thread_id,
                     "turnId": self._active_turn_id,
-                    "input": [{"type": "text", "text": text}],
+                    "input": self._build_codex_input(text, attachments),
                 },
             )
         except Exception:
             # If no turn is actively running, start a fresh turn instead.
-            await self.send_turn(text)
+            await self.send_turn(text, attachments=attachments)
 
     async def flush_message_buffer(self) -> None:
         """Atomically drain buffered streaming text and emit a persisted `message` event."""
@@ -222,6 +247,7 @@ class CodexAppServerDriver(JsonRpcStdioDriver):
                 tool_name="run_command",
                 command=cmd_str,
                 paths=[cwd],
+                extra_allowed_roots=self.extra_allowed_roots,
                 sandbox_escaped=escaped,
                 yolo_mode=self.yolo_mode,
             )

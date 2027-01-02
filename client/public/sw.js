@@ -47,13 +47,14 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache dynamic APIs, MCP, live previews, ntfy, or Git-versioned Visualize assets
+  // Never cache dynamic APIs, MCP, live previews, media streams, ntfy, or Git-versioned Visualize assets
   if (
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/mcp/') ||
     url.pathname.startsWith('/preview/') ||
     url.pathname.startsWith('/internal/') ||
     url.pathname.startsWith('/ntfy') ||
+    url.pathname.includes('/media/') ||
     url.pathname.includes('/viz')
   ) {
     return;

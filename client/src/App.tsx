@@ -8,6 +8,8 @@ import type {
   CreateSchedulePayload,
   GateDecision,
   LandMode,
+  MediaAttachment,
+  MediaAttachmentInput,
   ProviderType,
   WorkflowPreset,
 } from './types';
@@ -147,7 +149,13 @@ export function App() {
     navigateToSession(newSessionId);
   };
 
-  const handleSteer = async (target: string, text: string, hardInterrupt: boolean) => {
+  const handleSteer = async (
+    target: string,
+    text: string,
+    hardInterrupt: boolean,
+    attachments?: MediaAttachmentInput[],
+    attachmentPreviews?: MediaAttachment[]
+  ) => {
     if (!routeSessionId) return;
     const clientCmdId = makeIdempotencyKey('cli');
     const tempId = appendOptimisticUserPrompt(
@@ -155,12 +163,17 @@ export function App() {
       target,
       text,
       hardInterrupt,
-      clientCmdId
+      clientCmdId,
+      attachmentPreviews
     );
+    const body: Record<string, unknown> = { target, text, hard_interrupt: hardInterrupt };
+    if (attachments && attachments.length > 0) {
+      body.attachments = attachments;
+    }
     const res = await apiAction<{ queued?: boolean; command_id?: string }>(
       `/api/v1/sessions/${routeSessionId}/steer`,
       {
-        body: { target, text, hard_interrupt: hardInterrupt },
+        body,
         reason: 'steer_message',
         idempotencyKey: clientCmdId,
         errorFallback: 'Failed to send message',

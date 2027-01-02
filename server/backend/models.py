@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from typing import Annotated, Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 ProviderType = Annotated[str, Field(min_length=1, max_length=32, pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 SessionMode = Literal["repo", "scratch"]
@@ -42,6 +42,57 @@ class AgentSpec(BaseModel):
     initial_prompt: str | None = None
 
 
+class MediaAttachmentInput(BaseModel):
+    media_id: str = Field(..., min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,127}$")
+    filename: str = Field(default="file.bin", max_length=200)
+    size_bytes: int = Field(default=0, ge=0)
+    sha256: str = Field(default="", max_length=128)
+    mime_type: str | None = Field(default=None, max_length=160)
+    bucket: Literal["in", "out", "derived"] = "in"
+
+
+class MediaAssetRecord(BaseModel):
+    id: str
+    session_id: str
+    direction: Literal["input", "output"] = "input"
+    bucket: Literal["in", "out", "derived"] = "in"
+    origin: str = "user_upload"
+    agent_id: str | None = None
+    filename: str
+    mime_type: str = "application/octet-stream"
+    kind: Literal["image", "video", "audio", "document", "file"] = "file"
+    size_bytes: int = 0
+    sha256: str = ""
+    local_path: str = ""
+    caption: str = ""
+    meta: dict[str, Any] = Field(default_factory=dict)
+    has_thumb: bool = False
+    has_poster: bool = False
+    has_web_video: bool = False
+    created_at: float = Field(default_factory=time.time)
+
+    def to_chat_dict(self) -> dict[str, Any]:
+        return {
+            "media_id": self.id,
+            "session_id": self.session_id,
+            "direction": self.direction,
+            "bucket": self.bucket,
+            "origin": self.origin,
+            "agent_id": self.agent_id,
+            "filename": self.filename,
+            "mime_type": self.mime_type,
+            "kind": self.kind,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "caption": self.caption,
+            "meta": self.meta,
+            "has_thumb": self.has_thumb,
+            "has_poster": self.has_poster,
+            "has_web_video": self.has_web_video,
+            "created_at": self.created_at,
+        }
+
+
 class CreateSessionRequest(BaseModel):
     session_id: str | None = Field(default=None, pattern=r"^sess_[a-zA-Z0-9_-]{4,32}$")
     title: str | None = Field(default=None, max_length=140)
@@ -52,8 +103,15 @@ class CreateSessionRequest(BaseModel):
     preset: WorkflowPreset = "manual"
     lead_agent_id: str | None = None
     yolo_mode: bool = False
-    prompt: str = Field(..., min_length=1)
+    prompt: str = Field(default="")
+    attachments: list[MediaAttachmentInput] = Field(default_factory=list)
     agents: list[AgentSpec] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _require_prompt_or_attachments(self) -> "CreateSessionRequest":
+        if not self.prompt.strip() and not self.attachments:
+            raise ValueError("Either prompt or attachments is required")
+        return self
 
 
 class AddAgentRequest(BaseModel):
@@ -63,9 +121,16 @@ class AddAgentRequest(BaseModel):
 
 class SteerRequest(BaseModel):
     target: str = "@session"  # '@session' or '@<agent_id>' or '<agent_id>'
-    text: str = Field(..., min_length=1)
+    text: str = Field(default="")
+    attachments: list[MediaAttachmentInput] = Field(default_factory=list)
     hard_interrupt: bool = False
     selected_chip_id: str | None = None
+
+    @model_validator(mode="after")
+    def _require_text_or_attachments(self) -> "SteerRequest":
+        if not self.text.strip() and not self.attachments:
+            raise ValueError("Either text or attachments is required")
+        return self
 
 
 class ResolveGateRequest(BaseModel):

@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod outbox;
+pub mod presign;
 pub mod protocol;
 pub mod replicator;
 pub mod routes;

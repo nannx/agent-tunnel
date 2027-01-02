@@ -5,10 +5,13 @@ import type {
   ChatEntry,
   DecisionChipsState,
   GateDecision,
+  MediaAttachment,
+  MediaAttachmentInput,
   ScheduledEventRecord,
   SessionRecord,
 } from '../types';
 import { providerBadgeClass } from '../utils/providerMeta';
+import { formatBytes, uploadSessionFile } from '../utils/mediaUpload';
 import { MarkdownView } from './MarkdownView';
 import { selectActiveDecisionChips } from '../utils/decisionChips';
 import { partitionChatEntries } from '../utils/chatOrder';
@@ -20,7 +23,19 @@ import {
   PendingSchedulesStrip,
   ToolGroupCard,
 } from './chat/ChatCards';
+import { MediaAttachmentsGrid } from './chat/MediaCards';
 import { useChatScroll } from './chat/useChatScroll';
+
+interface PendingUploadItem {
+  localId: string;
+  filename: string;
+  sizeBytes: number;
+  progress: number;
+  status: 'uploading' | 'ready' | 'error';
+  error?: string;
+  attachmentInput?: MediaAttachmentInput;
+  preview?: MediaAttachment;
+}
 
 interface Props {
   session: SessionRecord;
@@ -30,7 +45,13 @@ interface Props {
   decisionChips?: DecisionChipsState;
   streamingByAgent: Record<string, { text: string; provider?: string }>;
   liveStatusByAgent: Record<string, { state: string; activity: string }>;
-  onSend: (target: string, text: string, hardInterrupt: boolean) => Promise<void>;
+  onSend: (
+    target: string,
+    text: string,
+    hardInterrupt: boolean,
+    attachments?: MediaAttachmentInput[],
+    attachmentPreviews?: MediaAttachment[]
+  ) => Promise<void>;
   onResolveGate: (gateId: string, decision: GateDecision) => Promise<void>;
   onCancelSchedule: (scheduleId: string) => Promise<void>;
   onRunScheduleNow: (scheduleId: string) => Promise<void>;
@@ -63,7 +84,10 @@ export function ChatPane({
   const [draft, setDraft] = useState('');
   const [hardInterrupt, setHardInterrupt] = useState(false);
   const [sending, setSending] = useState(false);
+  const [uploads, setUploads] = useState<PendingUploadItem[]>([]);
+  const [dragActive, setDragActive] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const valid = new Set(['@session', ...agents.map((a) => `@${a.id}`)]);
@@ -138,17 +162,87 @@ export function ChatPane({
       latestChipsSeq: latestChips?.toSeq,
     });
 
+  const handleFilesSelected = (fileList: FileList | File[]) => {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+    for (const file of files) {
+      const localId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      setUploads((prev) => [
+        ...prev,
+        {
+          localId,
+          filename: file.name || 'file.bin',
+          sizeBytes: file.size,
+          progress: 0,
+          status: 'uploading',
+        },
+      ]);
+      void uploadSessionFile(session.id, file, {
+        onProgress: (p) => {
+          setUploads((prev) =>
+            prev.map((u) => (u.localId === localId ? { ...u, progress: p } : u))
+          );
+        },
+      })
+        .then((res) => {
+          setUploads((prev) =>
+            prev.map((u) =>
+              u.localId === localId
+                ? {
+                    ...u,
+                    progress: 100,
+                    status: 'ready',
+                    attachmentInput: res.attachmentInput,
+                    preview: res.preview,
+                  }
+                : u
+            )
+          );
+        })
+        .catch((err) => {
+          setUploads((prev) =>
+            prev.map((u) =>
+              u.localId === localId
+                ? {
+                    ...u,
+                    status: 'error',
+                    error: err instanceof Error ? err.message : 'Upload failed',
+                  }
+                : u
+            )
+          );
+        });
+    }
+  };
+
+  const readyUploads = uploads.filter((u) => u.status === 'ready' && u.attachmentInput);
+  const anyUploading = uploads.some((u) => u.status === 'uploading');
+
   const submit = async () => {
     const text = draft.trim();
-    if (!text || sending) return;
+    if ((!text && readyUploads.length === 0) || sending || anyUploading) return;
+    const attachmentInputs = readyUploads
+      .map((u) => u.attachmentInput)
+      .filter((x): x is MediaAttachmentInput => Boolean(x));
+    const attachmentPreviews = readyUploads
+      .map((u) => u.preview)
+      .filter((x): x is MediaAttachment => Boolean(x));
+
     setSending(true);
     setDraft('');
+    setUploads((prev) => prev.filter((u) => u.status !== 'ready'));
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
     jumpToBottom('auto');
     try {
-      await onSend(target, text, hardInterrupt);
+      await onSend(
+        target,
+        text,
+        hardInterrupt,
+        attachmentInputs.length > 0 ? attachmentInputs : undefined,
+        attachmentPreviews.length > 0 ? attachmentPreviews : undefined
+      );
       setHardInterrupt(false);
     } finally {
       setSending(false);
@@ -156,7 +250,32 @@ export function ChatPane({
   };
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-slate-950">
+    <div
+      className="flex flex-col h-full min-h-0 bg-slate-950 relative"
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!dragActive) setDragActive(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setDragActive(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragActive(false);
+        if (e.dataTransfer?.files?.length) {
+          handleFilesSelected(e.dataTransfer.files);
+        }
+      }}
+    >
+      {dragActive && (
+        <div className="pointer-events-none absolute inset-2 z-40 rounded-2xl border-2 border-dashed border-indigo-400 bg-indigo-950/75 backdrop-blur-xs flex items-center justify-center">
+          <div className="text-center space-y-1">
+            <div className="text-sm font-bold text-indigo-100">Drop images, videos, or files</div>
+            <div className="text-xs text-indigo-300">Uploaded directly to your Storage Tier</div>
+          </div>
+        </div>
+      )}
       <PendingSchedulesStrip
         schedules={pendingSchedules}
         onOpenSchedules={onOpenSchedules}
@@ -223,10 +342,42 @@ export function ChatPane({
                         {entry.optimistic ? 'Sending…' : formatChatTime(entry.created_at)}
                       </span>
                     </div>
-                    <div className="text-sm whitespace-pre-wrap leading-relaxed break-words">
-                      {entry.text}
+                    {entry.text && (
+                      <div className="text-sm whitespace-pre-wrap leading-relaxed break-words">
+                        {entry.text}
+                      </div>
+                    )}
+                    {entry.attachments && entry.attachments.length > 0 && (
+                      <MediaAttachmentsGrid items={entry.attachments} tone="user" />
+                    )}
+                  </div>
+                </div>
+              );
+            }
+
+            if (entry.entry_type === 'media' && entry.media && entry.media.length > 0) {
+              return (
+                <div
+                  key={entry.seq_id}
+                  className="min-w-0 rounded-2xl rounded-bl-sm border border-slate-800 bg-slate-900/80 px-3.5 py-3 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded-md border font-mono text-[11px] font-semibold ${providerBadgeClass(entry.provider)}`}
+                      >
+                        @{entry.agent_id}
+                      </span>
+                      <span className="text-[11px] text-slate-400">Published media</span>
+                      <span className="text-[11px] text-slate-500">
+                        {formatChatTime(entry.created_at)}
+                      </span>
                     </div>
                   </div>
+                  {entry.caption && (
+                    <div className="text-xs text-slate-200 leading-relaxed">{entry.caption}</div>
+                  )}
+                  <MediaAttachmentsGrid items={entry.media} />
                 </div>
               );
             }
@@ -341,9 +492,14 @@ export function ChatPane({
                   </span>
                   <span className="opacity-80">{deliveryStatusLabel(entry.delivery_state)}</span>
                 </div>
-                <div className="text-sm whitespace-pre-wrap leading-relaxed break-words">
-                  {entry.text}
-                </div>
+                {entry.text && (
+                  <div className="text-sm whitespace-pre-wrap leading-relaxed break-words">
+                    {entry.text}
+                  </div>
+                )}
+                {entry.attachments && entry.attachments.length > 0 && (
+                  <MediaAttachmentsGrid items={entry.attachments} tone="user" />
+                )}
               </div>
             </div>
           ))}
@@ -489,7 +645,70 @@ export function ChatPane({
           </div>
         </div>
 
+        {uploads.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {uploads.map((u) => (
+              <div
+                key={u.localId}
+                className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs max-w-[260px] ${
+                  u.status === 'error'
+                    ? 'border-rose-500/60 bg-rose-950/40 text-rose-200'
+                    : 'border-slate-700 bg-slate-900 text-slate-200'
+                }`}
+              >
+                {u.preview?.local_preview_url ? (
+                  <img
+                    src={u.preview.local_preview_url}
+                    alt={u.filename}
+                    className="w-7 h-7 rounded object-cover shrink-0"
+                  />
+                ) : (
+                  <span className="text-sm shrink-0">📎</span>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-medium text-[11px]">{u.filename}</div>
+                  <div className="text-[10px] text-slate-400">
+                    {u.status === 'uploading'
+                      ? `Uploading ${u.progress}%…`
+                      : u.status === 'error'
+                        ? u.error || 'Error'
+                        : formatBytes(u.sizeBytes)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setUploads((prev) => prev.filter((x) => x.localId !== u.localId))}
+                  className="text-slate-400 hover:text-slate-100 text-xs px-1"
+                  aria-label={`Remove ${u.filename}`}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="flex items-end gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                handleFilesSelected(e.target.files);
+              }
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            title="Attach images, videos, audio, or files"
+            className="min-h-[44px] w-11 rounded-xl bg-slate-900 border border-slate-800 hover:border-indigo-500 text-slate-200 text-base shrink-0 flex items-center justify-center"
+          >
+            📎
+          </button>
           <textarea
             ref={textareaRef}
             rows={1}
@@ -498,6 +717,12 @@ export function ChatPane({
               setDraft(e.target.value);
               e.target.style.height = 'auto';
               e.target.style.height = `${Math.min(140, e.target.scrollHeight)}px`;
+            }}
+            onPaste={(e) => {
+              const items = e.clipboardData?.files;
+              if (items && items.length > 0) {
+                handleFilesSelected(items);
+              }
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -508,17 +733,17 @@ export function ChatPane({
             placeholder={
               hardInterrupt
                 ? `Interrupt & pivot ${target}...`
-                : `Message ${target}… (Enter to send)`
+                : `Message ${target}… (Enter to send, paste/drop files)`
             }
             className="flex-1 min-h-[44px] max-h-[140px] px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-800 focus:border-indigo-500 focus:outline-none text-sm text-slate-100 resize-none leading-snug"
           />
           <button
             type="button"
-            disabled={sending || !draft.trim()}
+            disabled={sending || anyUploading || (!draft.trim() && readyUploads.length === 0)}
             onClick={() => void submit()}
             className="min-h-[44px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold disabled:opacity-40 shrink-0"
           >
-            {sending ? '…' : 'Send'}
+            {sending || anyUploading ? '…' : 'Send'}
           </button>
         </div>
       </div>

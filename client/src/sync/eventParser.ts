@@ -3,6 +3,7 @@ import type {
   DiffFileEntry,
   EventRecord,
   GatewayStatus,
+  MediaAttachment,
   VisualizationMeta,
 } from '../types';
 
@@ -34,7 +35,8 @@ export function eventToChatEntry(ev: EventRecord): ChatEntry | null {
       et === 'agent_message' ||
       et === 'tool_step' ||
       et === 'diff' ||
-      et === 'error'
+      et === 'error' ||
+      et === 'media'
     ) {
       const evExtra = ev as unknown as Record<string, unknown>;
       const deliveryState = (p.delivery_state ?? evExtra.delivery_state) as
@@ -52,6 +54,7 @@ export function eventToChatEntry(ev: EventRecord): ChatEntry | null {
         agent_id: String(ev.agent_id || (et === 'user_prompt' ? 'user' : 'agent')),
         entry_type: et,
         text: typeof p.text === 'string' ? p.text : undefined,
+        caption: typeof p.caption === 'string' ? p.caption : undefined,
         target: typeof p.target === 'string' ? p.target : undefined,
         is_initial: Boolean(p.is_initial),
         is_scheduled: Boolean(p.is_scheduled),
@@ -63,6 +66,8 @@ export function eventToChatEntry(ev: EventRecord): ChatEntry | null {
         label: typeof p.label === 'string' ? p.label : undefined,
         preview: typeof p.preview === 'string' ? p.preview : undefined,
         files: Array.isArray(p.files) ? (p.files as DiffFileEntry[]) : undefined,
+        attachments: Array.isArray(p.attachments) ? (p.attachments as MediaAttachment[]) : undefined,
+        media: Array.isArray(p.media) ? (p.media as MediaAttachment[]) : undefined,
         created_at: ev.created_at,
         optimistic: Boolean(p.optimistic ?? evExtra.optimistic),
         delivery_state: deliveryState,
@@ -107,6 +112,7 @@ export function stagedFrameToChatEntry(
     entry_type: 'user_prompt',
     target: typeof body.target === 'string' ? body.target : String(msg.target || '@session'),
     text: typeof body.text === 'string' ? body.text : String(msg.text || ''),
+    attachments: Array.isArray(body.attachments) ? (body.attachments as MediaAttachment[]) : undefined,
     hard_interrupt: Boolean(body.hard_interrupt),
     created_at: nowMs / 1000,
     optimistic: true,

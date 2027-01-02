@@ -18,6 +18,7 @@ from backend.models import (
     BlackboardItem,
     EventRecord,
     GateStatus,
+    MediaAssetRecord,
     PathLease,
     ScheduledEventRecord,
     SessionRecord,
@@ -168,6 +169,28 @@ CREATE TABLE IF NOT EXISTS server_meta (
     value_json TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS media_assets (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    direction TEXT NOT NULL DEFAULT 'input',
+    bucket TEXT NOT NULL DEFAULT 'in',
+    origin TEXT NOT NULL DEFAULT 'user_upload',
+    agent_id TEXT,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    kind TEXT NOT NULL DEFAULT 'file',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    local_path TEXT NOT NULL DEFAULT '',
+    caption TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    has_thumb INTEGER NOT NULL DEFAULT 0,
+    has_poster INTEGER NOT NULL DEFAULT 0,
+    has_web_video INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_session_created ON media_assets(session_id, created_at ASC);
 """
 
 
@@ -1483,6 +1506,95 @@ class EventStore:
             status=row["status"],
             created_at=row["created_at"],
             resolved_at=row["resolved_at"],
+        )
+
+    async def upsert_media_asset(self, rec: MediaAssetRecord) -> MediaAssetRecord:
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO media_assets (
+                    id, session_id, direction, bucket, origin, agent_id, filename,
+                    mime_type, kind, size_bytes, sha256, local_path, caption,
+                    meta_json, has_thumb, has_poster, has_web_video, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    mime_type=excluded.mime_type,
+                    kind=excluded.kind,
+                    size_bytes=excluded.size_bytes,
+                    sha256=excluded.sha256,
+                    local_path=excluded.local_path,
+                    caption=excluded.caption,
+                    meta_json=excluded.meta_json,
+                    has_thumb=excluded.has_thumb,
+                    has_poster=excluded.has_poster,
+                    has_web_video=excluded.has_web_video
+                """,
+                (
+                    rec.id,
+                    rec.session_id,
+                    rec.direction,
+                    rec.bucket,
+                    rec.origin,
+                    rec.agent_id,
+                    rec.filename,
+                    rec.mime_type,
+                    rec.kind,
+                    int(rec.size_bytes),
+                    rec.sha256,
+                    rec.local_path,
+                    rec.caption,
+                    json.dumps(rec.meta or {}),
+                    1 if rec.has_thumb else 0,
+                    1 if rec.has_poster else 0,
+                    1 if rec.has_web_video else 0,
+                    float(rec.created_at),
+                ),
+            )
+            await self.conn.commit()
+        return rec
+
+    async def get_media_asset(self, media_id: str) -> MediaAssetRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM media_assets WHERE id = ?", (media_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return self._row_to_media(row) if row else None
+
+    async def list_media_assets(self, session_id: str) -> list[MediaAssetRecord]:
+        async with self.conn.execute(
+            "SELECT * FROM media_assets WHERE session_id = ? ORDER BY created_at ASC, id ASC",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+            return [self._row_to_media(r) for r in rows]
+
+    @staticmethod
+    def _row_to_media(row: aiosqlite.Row) -> MediaAssetRecord:
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        return MediaAssetRecord(
+            id=row["id"],
+            session_id=row["session_id"],
+            direction=row["direction"],
+            bucket=row["bucket"],
+            origin=row["origin"],
+            agent_id=row["agent_id"],
+            filename=row["filename"],
+            mime_type=row["mime_type"],
+            kind=row["kind"],
+            size_bytes=int(row["size_bytes"] or 0),
+            sha256=row["sha256"] or "",
+            local_path=row["local_path"] or "",
+            caption=row["caption"] or "",
+            meta=meta,
+            has_thumb=bool(row["has_thumb"]),
+            has_poster=bool(row["has_poster"]),
+            has_web_video=bool(row["has_web_video"]),
+            created_at=float(row["created_at"]),
         )
 
 

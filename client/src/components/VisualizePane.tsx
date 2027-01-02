@@ -183,7 +183,7 @@ export function VisualizePane({
           ref={iframeRef}
           title={`Visualize ${sessionId}`}
           src={iframeSrc}
-          sandbox="allow-scripts allow-same-origin"
+          sandbox="allow-scripts allow-same-origin allow-downloads"
           className="w-full h-full border-0 block"
         />
       </div>

@@ -47,6 +47,26 @@ def build_sessions_router(ctx: ServerContext) -> APIRouter:
             "latest_seq": ctx.store.latest_seq,
         }
 
+    def _hydrate_event(ev_dict: dict[str, Any]) -> dict[str, Any]:
+        raw = ev_dict.get("raw_payload")
+        if not isinstance(raw, dict):
+            return ev_dict
+        changed = False
+        new_raw = dict(raw)
+        for key in ("attachments", "media"):
+            val = new_raw.get(key)
+            if isinstance(val, list) and val:
+                new_raw[key] = [
+                    ctx.media.hydrate_chat_dict(it) if isinstance(it, dict) else it for it in val
+                ]
+                changed = True
+            elif isinstance(val, dict):
+                new_raw[key] = ctx.media.hydrate_chat_dict(val)
+                changed = True
+        if not changed:
+            return ev_dict
+        return {**ev_dict, "raw_payload": new_raw}
+
     @router.get("/api/v1/sessions/{session_id}")
     async def get_session_detail(
         session_id: str, _user: str = Depends(ctx.verify_tailscale_user)
@@ -65,10 +85,11 @@ def build_sessions_router(ctx: ServerContext) -> APIRouter:
             "leases": [l.model_dump() for l in await ctx.store.list_leases(session_id)],
             "visualizations": await ctx.store.list_visualizations(session_id, include_html=False),
             "chat_entries": [
-                e.model_dump() for e in await ctx.store.get_recent_chat_entries(session_id, limit=500)
+                _hydrate_event(e.model_dump())
+                for e in await ctx.store.get_recent_chat_entries(session_id, limit=500)
             ],
             "events": [
-                e.model_dump()
+                _hydrate_event(e.model_dump())
                 for e in await ctx.store.get_events_since(
                     0, session_id=session_id, only_mobile_visible=True, limit=1000
                 )
@@ -102,6 +123,7 @@ def build_sessions_router(ctx: ServerContext) -> APIRouter:
         try:
             res = await ctx.hub.delete_session(session_id)
             await ctx.visualize.delete_session_repo(session_id)
+            await ctx.media.delete_session_media(session_id)
             return res
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))

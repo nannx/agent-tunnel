@@ -65,6 +65,7 @@ READ_ONLY_TOOLS = {
     "board_reserve_paths",
     "board_release_paths",
     "board_publish_artifact",
+    "board_publish_media",
     "board_read_visualize",
     "board_list_schedules",
 }
@@ -186,11 +187,13 @@ class AgentDriver(ABC):
         ...
 
     @abstractmethod
-    async def send_turn(self, text: str) -> None:
+    async def send_turn(self, text: str, attachments: list[Any] | None = None) -> None:
         ...
 
     @abstractmethod
-    async def steer_turn(self, text: str, hard_interrupt: bool = False) -> None:
+    async def steer_turn(
+        self, text: str, hard_interrupt: bool = False, attachments: list[Any] | None = None
+    ) -> None:
         ...
 
     @abstractmethod

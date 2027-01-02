@@ -22,6 +22,7 @@ from backend.drivers.base import DriverEvent
 from backend.idempotency import IdempotencyMiddleware
 from backend.linux_supervisor import SleepInhibitor
 from backend.local_gpu import LlamaWorkerRelay, LocalGpuScheduler
+from backend.media import MediaService
 from backend.models import (
     AgentRecord,
     ApprovalGateRecord,
@@ -37,6 +38,7 @@ from backend.presentation.visualize_repo import VISUALIZE_THEME_GUIDE, Visualize
 from backend.provider_quota import ProviderQuotaService
 from backend.routes.context import ServerContext
 from backend.routes.control import build_control_router
+from backend.routes.media import build_media_router
 from backend.routes.sessions import build_sessions_router
 from backend.routes.visualize import build_visualize_router
 from backend.session_hub import DriverFactory, SessionHub
@@ -64,6 +66,7 @@ def create_app(
     llama_http_client: httpx.AsyncClient | None = None,
     worker_relay_http_client: httpx.AsyncClient | None = None,
     ntfy_http_client: httpx.AsyncClient | None = None,
+    storage_http_client: httpx.AsyncClient | None = None,
     quota_service: ProviderQuotaService | None = None,
     power_manager: PowerManager | None = None,
 ) -> FastAPI:
@@ -76,6 +79,7 @@ def create_app(
     slot0 = LlamaSlot0Client(cfg, http_client=llama_http_client)
     hydrator = PresentationHydrator(store, slot0)
     visualize = VisualizeEngine(cfg, store, slot0)
+    media = MediaService(cfg, store, http_client=storage_http_client)
     notifier = NotificationDispatcher(cfg, store, http_client=ntfy_http_client)
     preview_proxy = LocalPreviewProxy(store)
     worker_relay = LlamaWorkerRelay(
@@ -102,6 +106,10 @@ def create_app(
         await hydrator.handle_driver_event(session, agent, event)
         if event.kind == "turn_complete":
             power.record_user_activity("agent_turn_complete")
+            try:
+                await media.scan_session_outbox(session, agent_id=agent.id)
+            except Exception:
+                logger.warning("Outbox media scan failed for %s", session.id, exc_info=True)
             diff_dicts = [
                 {
                     "path": d.path,
@@ -191,6 +199,7 @@ def create_app(
         on_schedule_fired=on_schedule_fired,
         driver_factory=driver_factory,
         gpu_scheduler=gpu_scheduler,
+        media=media,
         llama_worker_relay_url=llama_worker_relay_url,
         llama_worker_relay_token=worker_relay.relay_token,
     )
@@ -199,6 +208,28 @@ def create_app(
     blackboard_mcp.on_schedule_wakeup = hub.schedule_wakeup
     blackboard_mcp.on_list_schedules = hub.list_schedules
     blackboard_mcp.on_cancel_schedule = hub.cancel_schedule
+
+    async def on_publish_media(
+        session_id: str,
+        *,
+        caller: str,
+        source_path: str,
+        caption: str = "",
+        post_to_chat: bool = True,
+    ) -> dict[str, Any]:
+        sess = await store.get_session(session_id)
+        if not sess:
+            raise KeyError(f"Session not found: {session_id}")
+        return await media.publish_output_file(
+            sess,
+            source_path,
+            agent_id=caller,
+            origin="agent_mcp",
+            caption=caption,
+            post_to_chat=post_to_chat,
+        )
+
+    blackboard_mcp.on_publish_media = on_publish_media
 
     worker_link_ref: list[WorkerLinkClient | None] = [None]
 
@@ -322,6 +353,7 @@ def create_app(
             await hub.shutdown()
             await hydrator.shutdown()
             await visualize.shutdown()
+            await media.close()
             await slot0.close()
             await worker_relay.close()
             await quotas.close()
@@ -348,6 +380,7 @@ def create_app(
     app.state.driver_registry = hub.driver_registry
     app.state.hydrator = hydrator
     app.state.visualize = visualize
+    app.state.media = media
     app.state.blackboard_mcp = blackboard_mcp
     app.state.worker_relay = worker_relay
     app.state.gpu_scheduler = gpu_scheduler
@@ -363,6 +396,7 @@ def create_app(
         store=store,
         hub=hub,
         visualize=visualize,
+        media=media,
         quotas=quotas,
         power=power,
         sleep_inhibitor=sleep_inhibitor,
@@ -371,13 +405,14 @@ def create_app(
         refine_session_title=_refine_session_title,
     )
 
-    # Mount Scoped FastMCP, Slot-1 Local GPU Relay, Preview Proxy, and Control/Session/Visualize routers
+    # Mount Scoped FastMCP, Slot-1 Local GPU Relay, Preview Proxy, and Control/Session/Visualize/Media routers
     app.include_router(blackboard_mcp.router)
     app.include_router(worker_relay.router)
     app.include_router(preview_proxy.router, dependencies=[Depends(ctx.verify_tailscale_user)])
     app.include_router(build_control_router(ctx))
     app.include_router(build_sessions_router(ctx))
     app.include_router(build_visualize_router(ctx))
+    app.include_router(build_media_router(ctx))
 
     # Optional Static Client Bundle Serving (runs cleanly API-only if client deployed separately)
     client_dist = cfg.effective_client_dist_dir

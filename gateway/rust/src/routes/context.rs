@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::auth::{AuthError, GatewayAuth};
 use crate::config::GatewayConfig;
 use crate::outbox::OutboxDrainer;
+use crate::presign::{build_visualize_csp, hydrate_payload_media};
 use crate::replicator::UpstreamReplicator;
 use crate::store::GatewayStore;
 use crate::transport::UpstreamTransport;
@@ -127,6 +128,27 @@ impl GatewayContext {
 
     pub fn is_online(&self) -> bool {
         self.worker_fsm.is_online()
+    }
+
+    pub fn storage_configured(&self) -> bool {
+        !self.cfg.storage_public_url.is_empty() && !self.cfg.storage_secret.is_empty()
+    }
+
+    pub fn visualize_csp(&self) -> String {
+        build_visualize_csp(&self.cfg.storage_public_url)
+    }
+
+    pub fn hydrate_media_value(&self, session_id: &str, val: &Value) -> Value {
+        if !self.storage_configured() {
+            return val.clone();
+        }
+        hydrate_payload_media(
+            val,
+            &self.cfg.storage_public_url,
+            &self.cfg.storage_secret,
+            session_id,
+            self.cfg.storage_presign_ttl_sec,
+        )
     }
 
     pub fn to_response(resp: UpstreamResponse) -> Response {

@@ -7,10 +7,18 @@ import time
 import uuid
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
-from gateway.routes.context import VISUALIZE_CSP, GatewayContext
+from gateway.presign import (
+    hydrate_media_item_urls,
+    is_safe_inline_mime,
+    presign_blob_get,
+    presign_upload,
+    sanitize_filename,
+)
+from gateway.routes.context import GatewayContext
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +105,15 @@ def build_sessions_router(ctx: GatewayContext) -> APIRouter:
                         await ctx.store.save_viz_versions(session_id, data["visualizations"])
                     if staged_entries and isinstance(data.get("chat_entries"), list):
                         data["chat_entries"] = [*data["chat_entries"], *staged_entries]
+                    if ctx.storage_configured:
+                        if isinstance(data.get("chat_entries"), list):
+                            data["chat_entries"] = [
+                                ctx.hydrate_media_payload(session_id, e) for e in data["chat_entries"]
+                            ]
+                        if isinstance(data.get("events"), list):
+                            data["events"] = [
+                                ctx.hydrate_media_payload(session_id, e) for e in data["events"]
+                            ]
                     data["pending_commands"] = pending
                     data["gateway"] = ctx.worker_fsm.snapshot()
                 return data
@@ -104,6 +121,9 @@ def build_sessions_router(ctx: GatewayContext) -> APIRouter:
         events = await ctx.store.get_events_since(0, session_id=session_id, limit=1000)
         versions = await ctx.store.list_viz_versions(session_id)
         chat_entries.extend(staged_entries)
+        if ctx.storage_configured:
+            chat_entries = [ctx.hydrate_media_payload(session_id, e) for e in chat_entries]
+            events = [ctx.hydrate_media_payload(session_id, e) for e in events]
         if not mirror and not chat_entries and not events and not pending:
             raise HTTPException(status_code=404, detail="Session not found")
         pending_gates, schedules = await ctx.cached_session_collections(session_id)
@@ -236,7 +256,7 @@ def build_sessions_router(ctx: GatewayContext) -> APIRouter:
             is_html = "text/html" in up.headers.get("content-type", "") or rel.endswith(".html")
             headers = {"Cache-Control": "no-store"}
             if is_html:
-                headers["Content-Security-Policy"] = VISUALIZE_CSP
+                headers["Content-Security-Policy"] = ctx.visualize_csp()
             return Response(
                 content=up.content,
                 status_code=200,
@@ -249,8 +269,227 @@ def build_sessions_router(ctx: GatewayContext) -> APIRouter:
         data, media_type = cached
         headers = {"Cache-Control": "no-store"}
         if "text/html" in media_type or rel.endswith(".html"):
-            headers["Content-Security-Policy"] = VISUALIZE_CSP
+            headers["Content-Security-Policy"] = ctx.visualize_csp()
         return Response(content=data, media_type=media_type, headers=headers)
+
+    # ------------------------------------------------------------------
+    # Stateless Storage Tier presign & media listing (never wakes desktop)
+    # ------------------------------------------------------------------
+
+    @router.post("/api/v1/sessions/{session_id}/media/presign")
+    async def presign_media_upload(
+        session_id: str, request: Request, _u: str = Depends(ctx.verify_client_user)
+    ) -> dict[str, Any]:
+        if not ctx.storage_configured:
+            raise HTTPException(status_code=503, detail="Storage tier is not configured")
+        body = await ctx.json_body(request)
+        filename = str(body.get("filename") or "file.bin")
+        try:
+            size_bytes = int(body.get("size_bytes") or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid size_bytes")
+        max_bytes = max(1, int(ctx.cfg.storage_max_upload_mb)) * 1024 * 1024
+        try:
+            return presign_upload(
+                public_url=ctx.cfg.storage_public_url,
+                secret=ctx.cfg.storage_secret,
+                session_id=session_id,
+                filename=filename,
+                size_bytes=size_bytes,
+                max_upload_bytes=max_bytes,
+                ttl_sec=ctx.cfg.storage_presign_ttl_sec,
+                media_id=str(body["media_id"]) if body.get("media_id") else None,
+                force_chunked=bool(body.get("force_chunked", False)),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/api/v1/sessions/{session_id}/media/sign-urls")
+    async def sign_media_urls(
+        session_id: str, request: Request, _u: str = Depends(ctx.verify_client_user)
+    ) -> dict[str, Any]:
+        if not ctx.storage_configured:
+            raise HTTPException(status_code=503, detail="Storage tier is not configured")
+        body = await ctx.json_body(request)
+        items = body.get("items") if isinstance(body.get("items"), list) else []
+        signed = [
+            hydrate_media_item_urls(
+                it,
+                public_url=ctx.cfg.storage_public_url,
+                secret=ctx.cfg.storage_secret,
+                session_id=session_id,
+                ttl_sec=ctx.cfg.storage_presign_ttl_sec,
+            )
+            for it in items
+            if isinstance(it, dict)
+        ]
+        return {"session_id": session_id, "items": signed}
+
+    @router.get("/api/v1/sessions/{session_id}/media")
+    async def list_session_media(
+        session_id: str, _u: str = Depends(ctx.verify_client_user)
+    ) -> dict[str, Any]:
+        up = await ctx.try_upstream_get(f"/api/v1/sessions/{session_id}/media", timeout=5.0)
+        if up is not None and up.status_code == 200:
+            data = up.json()
+            if isinstance(data, dict) and isinstance(data.get("items"), list) and ctx.storage_configured:
+                data["items"] = [
+                    hydrate_media_item_urls(
+                        it,
+                        public_url=ctx.cfg.storage_public_url,
+                        secret=ctx.cfg.storage_secret,
+                        session_id=session_id,
+                        ttl_sec=ctx.cfg.storage_presign_ttl_sec,
+                    )
+                    for it in data["items"]
+                    if isinstance(it, dict)
+                ]
+            return data
+        # Offline fallback: collect unique media items referenced in mirrored chat entries
+        entries = await ctx.store.get_recent_chat_entries(session_id, limit=500)
+        seen: dict[str, dict[str, Any]] = {}
+        for ev in entries:
+            raw = ev.get("raw_payload") if isinstance(ev, dict) else None
+            if not isinstance(raw, dict):
+                continue
+            for key in ("attachments", "media"):
+                val = raw.get(key)
+                cands = val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
+                for it in cands:
+                    if isinstance(it, dict):
+                        mid = str(it.get("media_id") or it.get("id") or "")
+                        if mid:
+                            seen[mid] = (
+                                hydrate_media_item_urls(
+                                    it,
+                                    public_url=ctx.cfg.storage_public_url,
+                                    secret=ctx.cfg.storage_secret,
+                                    session_id=session_id,
+                                    ttl_sec=ctx.cfg.storage_presign_ttl_sec,
+                                )
+                                if ctx.storage_configured
+                                else it
+                            )
+        return {"session_id": session_id, "items": list(seen.values())}
+
+    @router.post("/api/v1/sessions/{session_id}/media/upload")
+    @router.put("/api/v1/sessions/{session_id}/media/upload")
+    async def upload_media_forward(
+        session_id: str,
+        request: Request,
+        filename: str = Query(default="file.bin"),
+        media_id: str | None = Query(default=None),
+        mime_type: str | None = Query(default=None),
+        _u: str = Depends(ctx.verify_client_user),
+    ) -> JSONResponse:
+        """Uniform UI -> Gateway -> Storage Tier streaming upload forwarder."""
+        if not ctx.storage_configured:
+            raise HTTPException(status_code=503, detail="Storage tier is not configured")
+        mid = media_id or f"med_{uuid.uuid4().hex[:12]}"
+        safe_name = sanitize_filename(filename)
+        ct_hint = mime_type or request.headers.get("content-type") or "application/octet-stream"
+        admin_base = (ctx.cfg.storage_lan_url or ctx.cfg.storage_public_url).rstrip("/")
+        target_url = f"{admin_base}/v1/admin/blobs/{session_id}/in/{mid}"
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            resp = await client.put(
+                target_url,
+                headers={"X-Storage-Token": ctx.cfg.storage_secret},
+                content=request.stream(),
+            )
+        if resp.status_code >= 400:
+            raise HTTPException(status_code=resp.status_code, detail=f"Storage tier error: {resp.text[:300]}")
+        stored = resp.json()
+        signed_get = presign_blob_get(
+            public_url=ctx.cfg.storage_public_url,
+            secret=ctx.cfg.storage_secret,
+            session_id=session_id,
+            bucket="in",
+            media_id=mid,
+            ct=ct_hint,
+            disp="inline" if is_safe_inline_mime(ct_hint) else "attachment",
+            filename=safe_name,
+            ttl_sec=ctx.cfg.storage_presign_ttl_sec,
+        )
+        return JSONResponse(
+            {
+                "media_id": mid,
+                "session_id": session_id,
+                "bucket": "in",
+                "filename": safe_name,
+                "mime_type": ct_hint,
+                "size_bytes": int(stored.get("size_bytes") or 0),
+                "sha256": str(stored.get("sha256") or ""),
+                "url": signed_get,
+                "embed_url": f"/s/{session_id}/media/{mid}",
+            },
+            status_code=201,
+        )
+
+    @router.get("/s/{session_id}/media/{media_id}")
+    async def redirect_session_media(
+        session_id: str,
+        media_id: str,
+        variant: str = Query(default=""),
+        download: bool = Query(default=False),
+        bucket: str = Query(default=""),
+        ct: str = Query(default=""),
+        fn: str = Query(default=""),
+        _u: str = Depends(ctx.verify_client_user),
+    ) -> RedirectResponse:
+        """Stable non-expiring media route for Chat & Visualize HTML -> 307 to freshly signed Storage URL."""
+        if not ctx.storage_configured:
+            raise HTTPException(status_code=503, detail="Storage tier is not configured")
+        found_bucket = ""
+        found_ct = ""
+        found_fn = ""
+        has_web = False
+        entries = await ctx.store.get_recent_chat_entries(session_id, limit=500)
+        for ev in reversed(entries):
+            raw = ev.get("raw_payload") if isinstance(ev, dict) else None
+            if not isinstance(raw, dict):
+                continue
+            for key in ("media", "attachments"):
+                val = raw.get(key)
+                cands = val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
+                for it in cands:
+                    if isinstance(it, dict) and str(it.get("media_id") or it.get("id") or "") == media_id:
+                        direction = str(it.get("direction") or "")
+                        found_bucket = str(it.get("bucket") or ("out" if direction == "output" else "in"))
+                        found_ct = str(it.get("mime_type") or "")
+                        found_fn = str(it.get("filename") or "")
+                        has_web = bool(it.get("has_web_video"))
+                        break
+                if found_ct:
+                    break
+            if found_ct:
+                break
+
+        v_norm = variant.strip().lower()
+        if v_norm == "thumb":
+            tb, tid, tct, tfn, tdisp = "derived", f"{media_id}.thumb", "image/webp", f"{media_id}.webp", "inline"
+        elif v_norm == "poster":
+            tb, tid, tct, tfn, tdisp = "derived", f"{media_id}.poster", "image/webp", f"{media_id}.poster.webp", "inline"
+        elif v_norm == "web" or (not download and has_web and found_ct.startswith("video/")):
+            tb, tid, tct, tfn, tdisp = "derived", f"{media_id}.web", "video/mp4", found_fn or f"{media_id}.mp4", ("attachment" if download else "inline")
+        else:
+            tb = bucket if bucket in ("in", "out", "derived") else (found_bucket or "out")
+            tid = media_id
+            tct = found_ct or ct or "application/octet-stream"
+            tfn = found_fn or fn or f"{media_id}.bin"
+            tdisp = "inline" if (not download and is_safe_inline_mime(tct)) else "attachment"
+
+        signed = presign_blob_get(
+            public_url=ctx.cfg.storage_public_url,
+            secret=ctx.cfg.storage_secret,
+            session_id=session_id,
+            bucket=tb,
+            media_id=tid,
+            ct=tct,
+            disp=tdisp,
+            filename=tfn,
+            ttl_sec=ctx.cfg.storage_presign_ttl_sec,
+        )
+        return RedirectResponse(url=signed, status_code=307, headers={"Cache-Control": "no-store"})
 
     # ------------------------------------------------------------------
     # Outbox stageable writes
@@ -281,13 +520,20 @@ def build_sessions_router(ctx: GatewayContext) -> APIRouter:
             "updated_at": now,
         }
         await ctx.store.upsert_provisional_session(provisional)
+        staged_atts = body.get("attachments") if isinstance(body.get("attachments"), list) else []
         cmd = await ctx.outbox.enqueue_and_stage(
             idem,
             "POST",
             "/api/v1/sessions",
             body=body,
             session_id=session_id,
-            staged_meta={"entry_type": "user_prompt", "text": body.get("prompt", ""), "is_initial": True, "target": "@session"},
+            staged_meta={
+                "entry_type": "user_prompt",
+                "text": body.get("prompt", ""),
+                "is_initial": True,
+                "target": "@session",
+                **({"attachments": staged_atts} if staged_atts else {}),
+            },
         )
         return JSONResponse(
             {
@@ -302,6 +548,7 @@ def build_sessions_router(ctx: GatewayContext) -> APIRouter:
     @router.post("/api/v1/sessions/{session_id}/steer")
     async def steer_session(session_id: str, request: Request, _u: str = Depends(ctx.verify_client_user)) -> Response:
         body = await ctx.json_body(request)
+        staged_atts = body.get("attachments") if isinstance(body.get("attachments"), list) else []
         return await ctx.forward_or_stage(
             "POST",
             f"/api/v1/sessions/{session_id}/steer",
@@ -313,6 +560,7 @@ def build_sessions_router(ctx: GatewayContext) -> APIRouter:
                 "target": body.get("target", "@session"),
                 "text": body.get("text", ""),
                 "hard_interrupt": bool(body.get("hard_interrupt", False)),
+                **({"attachments": staged_atts} if staged_atts else {}),
             },
         )
 

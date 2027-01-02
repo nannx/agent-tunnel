@@ -46,6 +46,24 @@ class DriverContext:
         return self.settings.visualizations_dir / self.session.id
 
     @property
+    def session_media_dir(self) -> Path:
+        return self.settings.media_dir / self.session.id
+
+    @property
+    def session_outbox_dir(self) -> Path:
+        d = self.session_media_dir / "outbox"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    @property
+    def session_allowed_roots(self) -> list[Path]:
+        return [self.session_viz_dir, self.session_media_dir]
+
+    @property
+    def session_env_overrides(self) -> dict[str, str]:
+        return {"AGENT_TUNNEL_OUTPUT_DIR": str(self.session_outbox_dir)}
+
+    @property
     def _using_worker_relay(self) -> bool:
         return bool(self.settings.llama_worker_use_relay and self.llama_worker_relay_url)
 
@@ -142,7 +160,8 @@ class DriverRegistry:
                 accent="emerald",
                 factory=lambda ctx: AgyAcpDriver(
                     agy_bin=ctx.settings.agy_bin,
-                    extra_allowed_roots=[ctx.session_viz_dir],
+                    extra_allowed_roots=ctx.session_allowed_roots,
+                    env_overrides=ctx.session_env_overrides,
                     **ctx.common_kwargs,
                 ),
             )
@@ -158,6 +177,8 @@ class DriverRegistry:
                 factory=lambda ctx: CodexAppServerDriver(
                     codex_bin=ctx.settings.codex_bin,
                     model=ctx.agent.model,
+                    extra_allowed_roots=ctx.session_allowed_roots,
+                    env_overrides=ctx.session_env_overrides,
                     **ctx.common_kwargs,
                 ),
             )
@@ -179,7 +200,8 @@ class DriverRegistry:
                     reasoning_effort=ctx.agent.effort or ctx.settings.llama_worker_reasoning_effort,
                     settings=ctx.settings,
                     context_limit=ctx.settings.llama_context_limit,
-                    extra_allowed_roots=[ctx.session_viz_dir],
+                    extra_allowed_roots=ctx.session_allowed_roots,
+                    env_overrides=ctx.session_env_overrides,
                     **ctx.common_kwargs,
                 ),
             )
@@ -200,7 +222,8 @@ class DriverRegistry:
                     model=ctx.agent.model or ctx.settings.llama_model_name,
                     settings=ctx.settings,
                     context_limit=ctx.settings.llama_context_limit,
-                    extra_allowed_roots=[ctx.session_viz_dir],
+                    extra_allowed_roots=ctx.session_allowed_roots,
+                    env_overrides=ctx.session_env_overrides,
                     **ctx.common_kwargs,
                 ),
             )
@@ -220,7 +243,7 @@ class DriverRegistry:
                     cmd = list(_cfg.command)
                     if ctx.session.yolo_mode and _cfg.yolo_args:
                         cmd.extend(_cfg.yolo_args)
-                    env = dict(_cfg.env)
+                    env = {**ctx.session_env_overrides, **_cfg.env}
                     if _cfg.requires_llm and ctx.worker_llm_url:
                         env.setdefault("OPENAI_BASE_URL", ctx.worker_llm_url)
                         env.setdefault("OPENAI_API_KEY", ctx.worker_llm_api_key)
@@ -229,7 +252,7 @@ class DriverRegistry:
                         env_overrides=env,
                         strip_proxies=_cfg.local_gpu,
                         activity_label=f"Running {_name}",
-                        extra_allowed_roots=[ctx.session_viz_dir],
+                        extra_allowed_roots=ctx.session_allowed_roots,
                         **ctx.common_kwargs,
                     )
 
