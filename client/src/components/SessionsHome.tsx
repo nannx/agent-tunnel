@@ -15,7 +15,7 @@ import type {
 import { AttentionQueue } from './AttentionQueue';
 import { ProviderQuotaDashboard } from './ProviderQuotaDashboard';
 import { WorkerStatusControls } from './WorkerStatusControls';
-import { localAgentMeta } from '../utils/providerMeta';
+import { localAgentMeta, localProviderLabel } from '../utils/providerMeta';
 import { sortSessionsMostRecentFirst } from '../utils/sessionOrder';
 import {
   buildCronFromPreset,
@@ -112,6 +112,7 @@ export function SessionsHome({
   // Preset labels follow the server-advertised local model (from [llm].model),
   // not a hard-coded qwen4/glimmer string.
   const localAgent = localAgentMeta(providers);
+  const localProvider = localProviderLabel(providers);
 
   const orderedSessions = sortSessionsMostRecentFirst(sessions);
   const activeSessions = orderedSessions.filter((s) => s.state !== 'ARCHIVED');
@@ -269,8 +270,8 @@ export function SessionsHome({
               className="w-full h-11 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100"
             >
               <option value="manual">Default: Antigravity (Can call Local {localAgent.label} subagent)</option>
-              <option value="agy_qwen4">Hybrid: Antigravity + Local {localAgent.label} (OpenCode)</option>
-              <option value="local_qwen4">100% Local: {localAgent.label} via OpenCode (1M ctx)</option>
+              <option value="agy_qwen4">Hybrid: Antigravity + Local {localAgent.label} ({localProvider})</option>
+              <option value="local_qwen4">100% Local: {localAgent.label} via {localProvider} (1M ctx)</option>
               <option value="implement_review">Optional: Antigravity Implement + Codex Review</option>
               <option value="parallel_bakeoff">Optional: Parallel Bake-Off (Antigravity vs Codex)</option>
             </select>

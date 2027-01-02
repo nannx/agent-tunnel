@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import sys
 import tomllib
 from typing import Any
@@ -143,14 +144,34 @@ def _discover_fallback_gguf(models_dir: Path) -> Path | None:
     return candidates[0] if candidates else None
 
 
+def _read_strata_run_config(path: Path | None) -> dict[str, Any]:
+    """Best-effort read of a Strata run config JSON (`strata-*.json`) to inspect model/companion paths."""
+    if path is None or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _flag_value(argv: list[Any], *flags: str) -> str | None:
+    items = [str(x) for x in argv]
+    for i, tok in enumerate(items):
+        if tok in flags and i + 1 < len(items) and not items[i + 1].startswith("--"):
+            return items[i + 1]
+    return None
+
+
 def resolve_llama_launch_spec(
     cfg: dict[str, Any],
     *,
     repo_root: str | Path | None = None,
     profile_override: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve the complete local `llama-server` command line from `[llm]`, `[llm.local]`, and `[llm.models.*]`.
+    """Resolve the complete local inference command line from `[llm]`, `[llm.local]`, and `[llm.models.*]`.
 
+    Supports both `backend = "llama"` (default, `llama-server`) and `backend = "strata"` (`strata serve`).
     Swapping local GPU models only requires changing `[llm].model` in `agent-tunnel.toml`
     (or running `agent-tunnel llm use <profile>`).
     """
@@ -189,6 +210,82 @@ def resolve_llama_launch_spec(
     merged: dict[str, Any] = dict(local)
     merged.update(profile)
 
+    raw_backend = str(merged.get("backend") or "").strip().lower()
+    if not raw_backend:
+        raw_backend = "strata" if (merged.get("strata_config") or merged.get("strata_profile")) else "llama"
+    if raw_backend not in ("llama", "strata"):
+        raise ValueError(f"Unsupported local LLM backend {raw_backend!r} (expected 'llama' or 'strata')")
+
+    host = str(merged.get("host") or "127.0.0.1").strip()
+    port = _to_int(merged.get("port"), "port", 8090)
+
+    if raw_backend == "strata":
+        raw_bin = str(profile.get("bin") or (local.get("bin") if str(local.get("backend") or "").strip().lower() == "strata" else "") or "").strip()
+        if not raw_bin:
+            raw_bin = shutil.which("strata") or str(Path.home() / ".local" / "bin" / "strata")
+        bin_path = _resolve_repo_path(raw_bin, root)
+        if bin_path is None:
+            raise ValueError("Unable to resolve strata binary path")
+
+        strata_cfg_raw = merged.get("strata_config") or merged.get("strata_profile")
+        strata_cfg_path = _resolve_repo_path(strata_cfg_raw, root)
+        if strata_cfg_path is None:
+            raise ValueError(f"Profile {model_name or '(active)'!r} uses backend='strata' but has no `strata_config` path")
+
+        strata_doc = _read_strata_run_config(strata_cfg_path)
+        strata_args = strata_doc.get("args") if isinstance(strata_doc.get("args"), list) else []
+
+        gguf_raw = merged.get("gguf") or _flag_value(strata_args, "--model", "--native")
+        gguf_path = _resolve_repo_path(gguf_raw, root) if gguf_raw else None
+        mmproj_raw = merged.get("mmproj") or strata_doc.get("dsv41_mmproj") or _flag_value(strata_args, "--mmproj")
+        mmproj_path = _resolve_repo_path(mmproj_raw, root) if mmproj_raw else None
+        draft_raw = merged.get("model_draft") or strata_doc.get("dsv41_dspark") or _flag_value(strata_args, "--dspark-gguf", "--dspark")
+        if isinstance(draft_raw, str) and draft_raw.lower() in ("on", "off", "auto", "none"):
+            draft_raw = None
+        draft_path = _resolve_repo_path(draft_raw, root) if draft_raw else None
+
+        ctx_raw = profile.get("context_limit")
+        if ctx_raw is None:
+            ctx_from_cfg = _flag_value(strata_args, "--max-context", "--ctx")
+            ctx_raw = ctx_from_cfg or llm.get("context_limit") or local.get("context_limit")
+        ctx_size = _to_int(ctx_raw, "context_limit", 1048576)
+
+        alias = str(merged.get("alias") or model_name or strata_doc.get("model_name") or "local-llm").strip()
+        argv = [
+            str(bin_path),
+            "serve",
+            "--profile",
+            str(strata_cfg_path),
+            "--host",
+            host,
+            "--port",
+            str(port),
+        ]
+        if "parallel" in profile and profile["parallel"] is not None:
+            argv += ["--parallel", str(_to_int(profile["parallel"], "parallel", 1))]
+        if merged.get("shutdown_timeout") is not None:
+            argv += ["--shutdown-timeout", str(_to_int(merged["shutdown_timeout"], "shutdown_timeout", 30))]
+        if str(local.get("backend") or "").strip().lower() == "strata":
+            argv.extend(_to_argv_list(local.get("extra_args")))
+        argv.extend(_to_argv_list(profile.get("extra_args")))
+
+        return {
+            "backend": "strata",
+            "model": model_name or alias,
+            "alias": alias,
+            "bin": str(bin_path),
+            "strata_config": str(strata_cfg_path),
+            "gguf": str(gguf_path) if gguf_path else None,
+            "mmproj": str(mmproj_path) if mmproj_path else None,
+            "model_draft": str(draft_path) if draft_path else None,
+            "context_limit": ctx_size,
+            "host": host,
+            "port": port,
+            "ld_library_path": "",
+            "argv": argv,
+            "profiles": available_profiles,
+        }
+
     bin_path = _resolve_repo_path(merged.get("bin") or ".state/bin/llama/llama-server", root)
     if bin_path is None:
         raise ValueError("Unable to resolve llama-server binary path")
@@ -198,8 +295,6 @@ def resolve_llama_launch_spec(
         gguf_path = _discover_fallback_gguf(root / ".state" / "models")
 
     alias = str(merged.get("alias") or model_name or (gguf_path.stem if gguf_path else "local-llm")).strip()
-    host = str(merged.get("host") or "127.0.0.1").strip()
-    port = _to_int(merged.get("port"), "port", 8090)
     ngl = merged.get("ngl", 99)
     parallel = _to_int(merged.get("parallel"), "parallel", 2)
     ctx_raw = merged.get("context_limit")
@@ -282,9 +377,11 @@ def resolve_llama_launch_spec(
                 lib_dirs.append(str(child))
 
     return {
+        "backend": "llama",
         "model": model_name or alias,
         "alias": alias,
         "bin": str(bin_path),
+        "strata_config": None,
         "gguf": str(gguf_path) if gguf_path else None,
         "mmproj": str(mmproj_path) if mmproj_path else None,
         "model_draft": str(draft_path) if draft_path else None,
@@ -359,6 +456,8 @@ def resolve_server_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     put("agy_bin", srv.get("agy_bin"))
     put("codex_bin", srv.get("codex_bin"))
     put("opencode_bin", srv.get("opencode_bin"))
+    put("dsh_bin", srv.get("dsh_bin"))
+    put("local_agent_provider", srv.get("local_agent_provider"))
     if isinstance(cfg.get("agents"), dict) and cfg["agents"]:
         out["custom_agents"] = cfg["agents"]
     put("ntfy_base_url", srv.get("ntfy_base_url"))
@@ -370,14 +469,42 @@ def resolve_server_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     if isinstance(llm, dict) and llm:
         if llm.get("enabled", True) and str(llm.get("base_url") or "").strip():
             _, llm_profile = _active_llm_profile(cfg)
+            llm_local = llm.get("local") if isinstance(llm.get("local"), dict) else {}
+            backend = str(
+                llm_profile.get("backend")
+                or llm.get("backend")
+                or ("strata" if (llm_profile.get("strata_config") or llm_profile.get("strata_profile")) else llm_local.get("backend") or "")
+            ).strip().lower()
+            if backend:
+                out["llm_backend"] = backend
+            put(
+                "local_agent_provider",
+                llm_profile.get("local_provider")
+                or llm.get("local_provider")
+                or srv.get("local_agent_provider"),
+            )
             put("llama_server_url", llm.get("base_url"))
             put("llama_api_key", llm.get("api_key"))
             put("llama_model_name", llm_profile.get("alias") or llm.get("model"))
             put("llama_context_limit", llm_profile.get("context_limit") or llm.get("context_limit"))
-            if "slot_isolation" in llm:
+            if "slot_isolation" in llm_profile:
+                out["llama_slot_isolation"] = bool(llm_profile["slot_isolation"])
+            elif "slot_isolation" in llm:
                 out["llama_slot_isolation"] = bool(llm["slot_isolation"])
-            if "slot0_enabled" in llm:
+            if "slot0_enabled" in llm_profile:
+                out["llama_slot0_enabled"] = bool(llm_profile["slot0_enabled"])
+            elif "slot0_enabled" in llm:
                 out["llama_slot0_enabled"] = bool(llm["slot0_enabled"])
+            if "slot0_visualize_enabled" in llm_profile:
+                out["llama_slot0_visualize_enabled"] = bool(llm_profile["slot0_visualize_enabled"])
+            elif "slot0_visualize_enabled" in llm:
+                out["llama_slot0_visualize_enabled"] = bool(llm["slot0_visualize_enabled"])
+            put(
+                "llama_slot0_timeout_sec",
+                llm_profile.get("slot0_timeout_sec")
+                if "slot0_timeout_sec" in llm_profile
+                else llm.get("slot0_timeout_sec"),
+            )
             put(
                 "llama_slot0_reasoning_effort",
                 llm_profile.get("slot0_reasoning_effort") or llm.get("slot0_reasoning_effort"),
@@ -411,6 +538,11 @@ def resolve_server_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     put("power_rtc_lead_sec", pwr.get("rtc_lead_sec"))
     put("power_vram_tmpfs_path", pwr.get("vram_tmpfs_path"))
     put("power_vram_ram_headroom_gib", pwr.get("vram_ram_headroom_gib"))
+    if "strata_unload_on_sleep" in pwr:
+        out["power_strata_unload_on_sleep"] = bool(pwr["strata_unload_on_sleep"])
+    if "strata_reload_on_wake" in pwr:
+        out["power_strata_reload_on_wake"] = bool(pwr["strata_reload_on_wake"])
+    put("power_strata_unload_wait_sec", pwr.get("strata_unload_wait_sec"))
     if "check_local_activity" in pwr:
         out["power_check_local_activity"] = bool(pwr["check_local_activity"])
 

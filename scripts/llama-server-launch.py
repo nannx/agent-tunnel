@@ -6,7 +6,7 @@ sets `LD_LIBRARY_PATH` (including bundled `cudart-*` libraries), and `execv`s di
 into `llama-server` so systemd tracks the real server PID with zero wrapper overhead.
 
 Swapping local GPU models requires only changing `[llm].model` in `agent-tunnel.toml`
-(or running `agent-tunnel llm use <profile>`) and restarting `agent-tunnel-llama.service`.
+(or running `agent-tunnel llm use <profile>`) and restarting `agent-tunnel-llm.service`.
 """
 
 from __future__ import annotations
@@ -48,41 +48,54 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[llama-launcher] ERROR: {exc}", file=sys.stderr)
         return 1
 
+    backend = spec.get("backend", "llama")
     if args.dry_run:
-        print(f"LD_LIBRARY_PATH={shlex.quote(spec['ld_library_path'])}")
+        if spec.get("ld_library_path"):
+            print(f"LD_LIBRARY_PATH={shlex.quote(spec['ld_library_path'])}")
         print(" ".join(shlex.quote(x) for x in spec["argv"]))
         return 0
 
     bin_path = Path(spec["bin"])
     if not bin_path.is_file():
-        print(f"[llama-launcher] ERROR: llama-server binary not found: {bin_path}", file=sys.stderr)
+        print(f"[llm-launcher] ERROR: {backend} binary not found: {bin_path}", file=sys.stderr)
         return 1
     if not os.access(bin_path, os.X_OK):
-        print(f"[llama-launcher] ERROR: llama-server binary is not executable: {bin_path}", file=sys.stderr)
+        print(f"[llm-launcher] ERROR: {backend} binary is not executable: {bin_path}", file=sys.stderr)
         return 1
-    if not spec.get("gguf") or not Path(spec["gguf"]).is_file():
-        print(f"[llama-launcher] ERROR: model GGUF not found for '{spec['model']}': {spec.get('gguf')}", file=sys.stderr)
-        return 1
+    if backend == "strata":
+        strata_cfg = spec.get("strata_config")
+        if not strata_cfg or not Path(strata_cfg).is_file():
+            print(f"[llm-launcher] ERROR: strata config not found for '{spec['model']}': {strata_cfg}", file=sys.stderr)
+            return 1
+        if spec.get("gguf") and not Path(spec["gguf"]).is_file():
+            print(f"[llm-launcher] ERROR: model GGUF not found for '{spec['model']}': {spec['gguf']}", file=sys.stderr)
+            return 1
+    else:
+        if not spec.get("gguf") or not Path(spec["gguf"]).is_file():
+            print(f"[llm-launcher] ERROR: model GGUF not found for '{spec['model']}': {spec.get('gguf')}", file=sys.stderr)
+            return 1
     for opt_key in ("mmproj", "model_draft"):
         val = spec.get(opt_key)
         if val and not Path(val).is_file():
-            print(f"[llama-launcher] ERROR: configured {opt_key} not found: {val}", file=sys.stderr)
+            print(f"[llm-launcher] ERROR: configured {opt_key} not found: {val}", file=sys.stderr)
             return 1
 
-    existing_ld = os.environ.get("LD_LIBRARY_PATH", "").strip()
-    os.environ["LD_LIBRARY_PATH"] = (
-        f"{spec['ld_library_path']}:{existing_ld}" if existing_ld else spec["ld_library_path"]
-    )
+    if spec.get("ld_library_path"):
+        existing_ld = os.environ.get("LD_LIBRARY_PATH", "").strip()
+        os.environ["LD_LIBRARY_PATH"] = (
+            f"{spec['ld_library_path']}:{existing_ld}" if existing_ld else spec["ld_library_path"]
+        )
+    detail = f"strata_config={spec['strata_config']}" if backend == "strata" else f"gguf={spec['gguf']}"
     print(
-        f"[llama-launcher] Starting profile='{spec['model']}' alias='{spec['alias']}' "
-        f"ctx={spec['context_limit']} gguf={spec['gguf']}",
+        f"[llm-launcher] Starting backend='{backend}' profile='{spec['model']}' alias='{spec['alias']}' "
+        f"ctx={spec['context_limit']} {detail}",
         file=sys.stderr,
         flush=True,
     )
     try:
         os.execv(str(bin_path), spec["argv"])
     except OSError as exc:
-        print(f"[llama-launcher] ERROR: failed to exec {bin_path}: {exc}", file=sys.stderr)
+        print(f"[llm-launcher] ERROR: failed to exec {bin_path}: {exc}", file=sys.stderr)
         return 1
     return 0
 

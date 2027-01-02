@@ -13,7 +13,8 @@ STATE_DIR="${AGENT_TUNNEL_HOME:-$REPO_ROOT/.state}"
 MANIFEST_PATH="$STATE_DIR/install-manifest.json"
 UNIT_NAME="agent-tunnel.service"
 NTFY_UNIT_NAME="agent-tunnel-ntfy.service"
-LLAMA_UNIT_NAME="agent-tunnel-llama.service"
+LLM_UNIT_NAME="agent-tunnel-llm.service"
+LEGACY_LLAMA_UNIT_NAME="agent-tunnel-llama.service"
 
 DEFAULT_SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 DEFAULT_BIN_DIR="$HOME/.local/bin"
@@ -146,7 +147,7 @@ cmd_install() {
       --no-systemctl) no_systemctl=1; shift ;;
       --enable-service) enable_service=1; shift ;;
       --enable-tailscale) enable_tailscale=1; shift ;;
-      --with-local-llama) with_local_llama=1; shift ;;
+      --with-local-llama|--with-local-llm) with_local_llama=1; shift ;;
       -h|--help)
         cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
@@ -159,7 +160,7 @@ Usage: ./install.sh [OPTIONS]
   --skip-bin            Skip creating ~/.local/bin/agent-tunnel CLI symlink
   --enable-service      Run `systemctl --user enable --now agent-tunnel.service`
   --enable-tailscale    Run `tailscale serve --bg <PORT>`
-  --with-local-llama    Also manage optional local companion agent-tunnel-llama.service
+  --with-local-llm      Also manage optional local companion agent-tunnel-llm.service (alias: --with-local-llama)
 EOF
         return 0
         ;;
@@ -304,28 +305,36 @@ EOF
     mv -f "$STAGING_DIR/$NTFY_UNIT_NAME" "$rendered_ntfy_unit"
   fi
 
-  # Optional Step 3c: Only manage local llama-server companion unit when explicitly requested via --with-local-llama
-  # (server/ is orthogonal to llama.cpp and connects to any external OpenAI-compatible [llm].base_url)
-  local rendered_llama_unit=""
-  if [[ "$with_local_llama" -eq 1 && -x "$STATE_DIR/bin/llama/llama-server" && -d "$STATE_DIR/models" ]]; then
-    rendered_llama_unit="$STATE_DIR/systemd/$LLAMA_UNIT_NAME"
-    cat > "$STAGING_DIR/$LLAMA_UNIT_NAME" <<EOF
+  # Optional Step 3c: Manage local GPU inference companion unit when explicitly requested via --with-local-llm/--with-local-llama
+  # (supports both Strata and llama.cpp backends via scripts/llama-server-launch.py)
+  local rendered_llm_unit=""
+  local has_local_llm_backend=0
+  if [[ -x "$STATE_DIR/bin/llama/llama-server" && -d "$STATE_DIR/models" ]]; then
+    has_local_llm_backend=1
+  elif command -v strata >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/strata" ]]; then
+    has_local_llm_backend=1
+  fi
+  if [[ "$with_local_llama" -eq 1 && "$has_local_llm_backend" -eq 1 ]]; then
+    rendered_llm_unit="$STATE_DIR/systemd/$LLM_UNIT_NAME"
+    cat > "$STAGING_DIR/$LLM_UNIT_NAME" <<EOF
 [Unit]
-Description=agent-tunnel — Local GPU llama-server (Config-Driven Slot 0 A2UI + Worker Slots)
+Description=agent-tunnel — Local GPU Inference Server (Config-Driven Strata / llama.cpp)
 After=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=$STATE_DIR
+Environment=PATH=%h/.local/bin:$STATE_DIR/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 $REPO_ROOT/scripts/llama-server-launch.py --config $REPO_ROOT/agent-tunnel.toml
 Restart=always
 RestartSec=5
+TimeoutStopSec=35
 
 [Install]
 WantedBy=default.target
 EOF
-    mv -f "$STAGING_DIR/$LLAMA_UNIT_NAME" "$rendered_llama_unit"
+    mv -f "$STAGING_DIR/$LLM_UNIT_NAME" "$rendered_llm_unit"
   fi
 
   # Step 4: Atomically link systemd unit(s)
@@ -338,9 +347,17 @@ EOF
       atomic_symlink "$rendered_ntfy_unit" "$installed_ntfy_link"
       push_rollback "safe_unlink_owned_symlink '$installed_ntfy_link'"
     fi
-    if [[ -n "$rendered_llama_unit" ]]; then
-      installed_llama_link="$systemd_dir/$LLAMA_UNIT_NAME"
-      atomic_symlink "$rendered_llama_unit" "$installed_llama_link"
+    if [[ -n "$rendered_llm_unit" ]]; then
+      # Cleanly retire legacy agent-tunnel-llama.service symlink/unit on upgrade so only agent-tunnel-llm.service binds port 8090
+      if [[ -L "$systemd_dir/$LEGACY_LLAMA_UNIT_NAME" ]] && unit_belongs_to_state "$systemd_dir" "$LEGACY_LLAMA_UNIT_NAME"; then
+        if should_use_systemctl "$systemd_dir" "$no_systemctl"; then
+          systemctl --user disable --now "$LEGACY_LLAMA_UNIT_NAME" >/dev/null 2>&1 || true
+        fi
+        safe_unlink_owned_symlink "$systemd_dir/$LEGACY_LLAMA_UNIT_NAME"
+        rm -f "$STATE_DIR/systemd/$LEGACY_LLAMA_UNIT_NAME"
+      fi
+      installed_llama_link="$systemd_dir/$LLM_UNIT_NAME"
+      atomic_symlink "$rendered_llm_unit" "$installed_llama_link"
       push_rollback "safe_unlink_owned_symlink '$installed_llama_link'"
     fi
     if should_use_systemctl "$systemd_dir" "$no_systemctl"; then
@@ -376,8 +393,8 @@ EOF
       push_rollback "systemctl --user disable --now '$NTFY_UNIT_NAME' >/dev/null 2>&1 || true"
     fi
     if [[ -n "$installed_llama_link" ]]; then
-      systemctl --user enable --force --now "$LLAMA_UNIT_NAME"
-      push_rollback "systemctl --user disable --now '$LLAMA_UNIT_NAME' >/dev/null 2>&1 || true"
+      systemctl --user enable --force --now "$LLM_UNIT_NAME"
+      push_rollback "systemctl --user disable --now '$LLM_UNIT_NAME' >/dev/null 2>&1 || true"
     fi
     systemctl --user enable --force --now "$UNIT_NAME"
     systemd_enabled="true"
@@ -416,7 +433,7 @@ manifest = {
     "external_symlinks": [p for p in (sysd, ntfyl, llamal, binl) if p],
     "systemd_unit_link": sysd or None,
     "ntfy_unit_link": ntfyl or None,
-    "llama_unit_link": llamal or None,
+    "llm_unit_link": llamal or None,
     "cli_bin_link": binl or None,
     "systemd_enabled": sysd_en == "true",
     "tailscale_configured": ts_en == "true",
@@ -489,7 +506,7 @@ EOF
   local touched_host_systemd=0
   if should_use_systemctl "$systemd_dir" "$no_systemctl"; then
     local u
-    for u in "$UNIT_NAME" "$NTFY_UNIT_NAME" "$LLAMA_UNIT_NAME"; do
+    for u in "$UNIT_NAME" "$NTFY_UNIT_NAME" "$LLM_UNIT_NAME" "$LEGACY_LLAMA_UNIT_NAME"; do
       if ! unit_belongs_to_state "$systemd_dir" "$u"; then
         warn "Skipped stopping $u (belongs to a different state directory)"
         continue
@@ -510,7 +527,7 @@ EOF
 
   # 3. Remove all external symlinks recorded in manifest + default locations (strictly ownership-checked)
   local link
-  for link in "${manifest_symlinks[@]+"${manifest_symlinks[@]}"}" "$systemd_dir/$UNIT_NAME" "$systemd_dir/$NTFY_UNIT_NAME" "$systemd_dir/$LLAMA_UNIT_NAME" "$bin_dir/agent-tunnel"; do
+  for link in "${manifest_symlinks[@]+"${manifest_symlinks[@]}"}" "$systemd_dir/$UNIT_NAME" "$systemd_dir/$NTFY_UNIT_NAME" "$systemd_dir/$LLM_UNIT_NAME" "$systemd_dir/$LEGACY_LLAMA_UNIT_NAME" "$bin_dir/agent-tunnel"; do
     [[ -n "$link" ]] && safe_unlink_owned_symlink "$link"
   done
 
@@ -564,7 +581,7 @@ cmd_audit() {
 
   local leftovers=0
   local u
-  for u in "$UNIT_NAME" "$NTFY_UNIT_NAME" "$LLAMA_UNIT_NAME"; do
+  for u in "$UNIT_NAME" "$NTFY_UNIT_NAME" "$LLM_UNIT_NAME" "$LEGACY_LLAMA_UNIT_NAME"; do
     if [[ -L "$systemd_dir/$u" || -e "$systemd_dir/$u" ]]; then
       [[ "$expect_clean" -eq 1 ]] && { err "Leftover systemd unit: $systemd_dir/$u"; leftovers=$((leftovers + 1)); }
     fi
@@ -590,7 +607,7 @@ cmd_audit() {
   log "  Manifest ($MANIFEST_PATH): $([[ -f "$MANIFEST_PATH" ]] && echo 'present' || echo 'absent')"
   log "  systemd link ($systemd_dir/$UNIT_NAME): $([[ -L "$systemd_dir/$UNIT_NAME" ]] && readlink "$systemd_dir/$UNIT_NAME" || echo 'absent')"
   log "  ntfy link ($systemd_dir/$NTFY_UNIT_NAME): $([[ -L "$systemd_dir/$NTFY_UNIT_NAME" ]] && readlink "$systemd_dir/$NTFY_UNIT_NAME" || echo 'absent')"
-  log "  llama link ($systemd_dir/$LLAMA_UNIT_NAME): $([[ -L "$systemd_dir/$LLAMA_UNIT_NAME" ]] && readlink "$systemd_dir/$LLAMA_UNIT_NAME" || echo 'absent')"
+  log "  llm link ($systemd_dir/$LLM_UNIT_NAME): $([[ -L "$systemd_dir/$LLM_UNIT_NAME" ]] && readlink "$systemd_dir/$LLM_UNIT_NAME" || echo 'absent')"
   log "  CLI link ($bin_dir/agent-tunnel): $([[ -L "$bin_dir/agent-tunnel" ]] && readlink "$bin_dir/agent-tunnel" || echo 'absent')"
 }
 
@@ -646,17 +663,27 @@ active = str(llm.get("model") or "").strip()
 models = llm.get("models") if isinstance(llm.get("models"), dict) else {}
 
 live_alias = None
+live_service = None
 base_url = str(llm.get("base_url") or "http://127.0.0.1:8090/v1").rstrip("/")
-props_url = (base_url[:-3] if base_url.endswith("/v1") else base_url) + "/props"
+root_url = base_url[:-3] if base_url.endswith("/v1") else base_url
 try:
-    with urllib.request.urlopen(props_url, timeout=2) as r:
+    with urllib.request.urlopen(root_url + "/props", timeout=2) as r:
         live_alias = json.loads(r.read().decode()).get("model_alias")
 except Exception:
     pass
+try:
+    with urllib.request.urlopen(root_url + "/health", timeout=2) as r:
+        h = json.loads(r.read().decode())
+        live_service = h.get("service")
+        if not live_alias and h.get("model"):
+            live_alias = h.get("model")
+except Exception:
+    pass
 
+live_label = f"{live_alias} ({live_service})" if (live_alias and live_service) else (live_alias or "(offline)")
 print(f"Config file : {cfg_path}")
 print(f"Configured  : {active or '(unset)'}")
-print(f"Live server : {live_alias or '(offline)'}")
+print(f"Live server : {live_label}")
 print()
 if not models:
     print("No [llm.models.*] profiles defined in agent-tunnel.toml.")
@@ -668,9 +695,14 @@ for name in sorted(models.keys()):
     except ValueError as exc:
         print(f" {mark} {name:38s} INVALID ({exc})")
         continue
+    backend = spec.get("backend", "llama")
     gguf = pathlib.Path(spec["gguf"]) if spec.get("gguf") else None
-    exists = "OK" if (gguf and gguf.is_file()) else "MISSING"
-    extras = []
+    if backend == "strata":
+        scfg = pathlib.Path(spec["strata_config"]) if spec.get("strata_config") else None
+        exists = "OK" if (scfg and scfg.is_file() and (gguf is None or gguf.is_file())) else "MISSING"
+    else:
+        exists = "OK" if (gguf and gguf.is_file()) else "MISSING"
+    extras = [backend]
     if spec.get("model_draft"):
         d_ok = pathlib.Path(spec["model_draft"]).is_file()
         extras.append("draft" if d_ok else "draft:MISSING")
@@ -683,7 +715,7 @@ PY
       ;;
     use)
       local target_profile="${1:-}"
-      [[ -n "$target_profile" ]] || { err "Usage: agent-tunnel llm use <profile> [--no-restart] [--llama-only] [--with-server]"; return 2; }
+      [[ -n "$target_profile" ]] || { err "Usage: agent-tunnel llm use <profile> [--no-restart] [--llm-only] [--with-server]"; return 2; }
       shift
       # Default: restart both llama + server. The server derives the local
       # agent id/label (Settings.local_agent_id) from [llm].model at startup,
@@ -693,7 +725,7 @@ PY
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --no-restart) do_restart=0; shift ;;
-          --llama-only) restart_server=0; shift ;;
+          --llm-only|--llama-only) restart_server=0; shift ;;
           --with-server) restart_server=1; shift ;;
           *) err "Unknown option for llm use: $1"; return 2 ;;
         esac
@@ -716,10 +748,18 @@ try:
 except ValueError as exc:
     sys.exit(f"ERROR: {exc}")
 
+backend = spec.get("backend", "llama")
 if not spec.get("bin") or not pathlib.Path(spec["bin"]).is_file() or not os.access(spec["bin"], os.X_OK):
-    sys.exit(f"ERROR: llama-server binary missing or not executable: {spec.get('bin')}")
-if not spec.get("gguf") or not pathlib.Path(spec["gguf"]).is_file():
-    sys.exit(f"ERROR: Model GGUF missing on disk for '{target}': {spec.get('gguf')}")
+    sys.exit(f"ERROR: {backend} binary missing or not executable: {spec.get('bin')}")
+if backend == "strata":
+    scfg = spec.get("strata_config")
+    if not scfg or not pathlib.Path(scfg).is_file():
+        sys.exit(f"ERROR: Strata run config missing on disk for '{target}': {scfg}")
+    if spec.get("gguf") and not pathlib.Path(spec["gguf"]).is_file():
+        sys.exit(f"ERROR: Model GGUF missing on disk for '{target}': {spec.get('gguf')}")
+else:
+    if not spec.get("gguf") or not pathlib.Path(spec["gguf"]).is_file():
+        sys.exit(f"ERROR: Model GGUF missing on disk for '{target}': {spec.get('gguf')}")
 for opt_key in ("mmproj", "model_draft"):
     opt_val = spec.get(opt_key)
     if opt_val and not pathlib.Path(opt_val).is_file():
@@ -774,8 +814,8 @@ except Exception:
 print(f"Updated [llm].model = {json.dumps(canonical_name)} in {cfg_path}")
 PY
       if [[ "$do_restart" -eq 1 ]]; then
-        log "Restarting $LLAMA_UNIT_NAME to load '$target_profile'..."
-        systemctl --user restart "$LLAMA_UNIT_NAME"
+        log "Restarting $LLM_UNIT_NAME to load '$target_profile'..."
+        systemctl --user restart "$LLM_UNIT_NAME"
         if [[ "$restart_server" -eq 1 ]]; then
           log "Restarting $UNIT_NAME to reload model metadata (local agent id/label)..."
           systemctl --user restart "$UNIT_NAME"
@@ -787,19 +827,19 @@ PY
     cmd)
       python3 "$REPO_ROOT/scripts/llama-server-launch.py" --config "$cfg_file" --dry-run "$@"
       ;;
-    start)   systemctl --user start "$LLAMA_UNIT_NAME" ;;
-    stop)    systemctl --user stop "$LLAMA_UNIT_NAME" ;;
-    restart) systemctl --user restart "$LLAMA_UNIT_NAME" ;;
-    status)  systemctl --user status "$LLAMA_UNIT_NAME" --no-pager ;;
-    logs)    journalctl --user -u "$LLAMA_UNIT_NAME" -f ;;
+    start)   systemctl --user start "$LLM_UNIT_NAME" ;;
+    stop)    systemctl --user stop "$LLM_UNIT_NAME" ;;
+    restart) systemctl --user restart "$LLM_UNIT_NAME" ;;
+    status)  systemctl --user status "$LLM_UNIT_NAME" --no-pager ;;
+    logs)    journalctl --user -u "$LLM_UNIT_NAME" -f ;;
     *)
       cat <<'EOF'
 Usage: agent-tunnel llm <command>
   list                          List configured [llm.models.*] profiles & active/live model
-  use <profile> [--no-restart] [--llama-only]
-                                Switch [llm].model in agent-tunnel.toml and restart llama + server
-  cmd [--profile <name>]        Print resolved llama-server command line
-  start|stop|restart|status|logs Control agent-tunnel-llama.service
+  use <profile> [--no-restart] [--llm-only]
+                                Switch [llm].model in agent-tunnel.toml and restart LLM + server
+  cmd [--profile <name>]        Print resolved local LLM server command line
+  start|stop|restart|status|logs Control agent-tunnel-llm.service
 EOF
       ;;
   esac

@@ -724,3 +724,200 @@ async def test_dedup_presleep_resume_and_no_resume_lock_clobber_race(tmp_path: P
     finally:
         await pm.shutdown()
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_strata_presleep_unload_ram_headroom_and_lazy_vs_eager_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import backend.power_manager as pm_mod
+
+    clock = FakeClock()
+    rtc_path = tmp_path / "rtc_wakealarm"
+    rtc_path.write_text("", encoding="utf-8")
+
+    # Simulate a dual-GPU host with Strata loaded: 45.34 GiB VRAM used, only 20 GiB MemAvailable
+    strata_state = {"loaded": True, "busy": False}
+    strata_calls: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        strata_calls.append(
+            (request.method, str(request.url), request.headers.get("Content-Type"))
+        )
+        if request.url.path == "/health":
+            return httpx.Response(
+                200,
+                json={"status": "ok", "service": "strata", "loaded": strata_state["loaded"]},
+            )
+        if request.url.path == "/unload":
+            assert request.headers.get("Content-Type", "").startswith("application/json")
+            if strata_state["busy"]:
+                return httpx.Response(409, json={"status": "busy"})
+            if not strata_state["loaded"]:
+                return httpx.Response(200, json={"status": "not loaded"})
+            strata_state["loaded"] = False
+            return httpx.Response(200, json={"status": "unloaded"})
+        if request.url.path == "/load":
+            assert request.headers.get("Content-Type", "").startswith("application/json")
+            strata_state["loaded"] = True
+            return httpx.Response(200, json={"status": "loaded"})
+        return httpx.Response(404)
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(pm_mod, "read_nvidia_preserve_params", lambda: (True, "/run/nvidia-vram"))
+    monkeypatch.setattr(pm_mod, "inspect_tmpfs_mount", lambda _p: (True, 56.0))
+    monkeypatch.setattr(
+        pm_mod,
+        "read_mem_available_gib",
+        lambda: 20.0 if strata_state["loaded"] else 84.0,
+    )
+
+    async def _fake_vram_used() -> float:
+        return 45.34 if strata_state["loaded"] else 0.8
+
+    monkeypatch.setattr(pm_mod, "probe_total_vram_used_gib", _fake_vram_used)
+
+    cfg = Settings(
+        home_dir=tmp_path / "state",
+        llm_backend="strata",
+        llama_server_url="http://127.0.0.1:8090/v1",
+        power_auto_sleep_enabled=True,
+        power_idle_timeout_sec=60,
+        power_wake_grace_sec=120,
+        power_vram_tmpfs_path=Path("/run/nvidia-vram"),
+        power_vram_ram_headroom_gib=8.0,
+        power_strata_unload_on_sleep=True,
+        power_strata_reload_on_wake=False,
+        power_strata_unload_wait_sec=15.0,
+        power_rtc_wakealarm_path=rtc_path,
+        power_check_local_activity=False,
+    )
+    cfg.ensure_dirs()
+    store = EventStore(cfg.db_path)
+    await store.open()
+
+    pm = PowerManager(
+        settings=cfg,
+        store=store,
+        sleep_inhibitor=SleepInhibitor(),
+        http_client=mock_http,
+        now_fn=clock.now,
+    )
+    try:
+        # 1. With strata_unload_on_sleep=True & Strata loaded, auto-sleep is NOT blocked by ram_headroom_low
+        clock.advance(120)
+        snap = await pm.get_status()
+        assert snap.vram_preserve.strata_unload_on_sleep is True
+        assert snap.vram_preserve.strata_loaded is True
+        assert snap.vram_preserve.ram_safe_for_warm_suspend is True
+        assert "ram_headroom_low" not in snap.blockers
+        assert snap.can_auto_sleep_now is True
+
+        # 2. If strata_unload_on_sleep=False, ram_headroom_low blocks auto-sleep as before
+        cfg.power_strata_unload_on_sleep = False
+        pm._last_vram_cache = None
+        snap_disabled = await pm.get_status()
+        assert snap_disabled.vram_preserve.ram_safe_for_warm_suspend is False
+        assert "ram_headroom_low" in snap_disabled.blockers
+        cfg.power_strata_unload_on_sleep = True
+        pm._last_vram_cache = None
+
+        # 3. If Strata returns 409 busy during manual request_sleep_now(force=False), sleep is rejected
+        strata_state["busy"] = True
+        with pytest.raises(RuntimeError, match="Strata could not unload before sleep"):
+            await pm.request_sleep_now(force=False)
+        assert strata_state["loaded"] is True
+
+        # 4. When idle, prepare_for_sleep unloads Strata and post-unload VRAM/RAM telemetry is clean
+        strata_state["busy"] = False
+        pm._last_prepare_cache = None
+        prep = await pm.prepare_for_sleep()
+        assert prep["strata_unloaded"] is True
+        assert prep["strata_unload_status"] == "unloaded"
+        assert strata_state["loaded"] is False
+        assert prep["vram_preserve"]["strata_loaded"] is False
+        assert prep["vram_preserve"]["vram_used_gib"] == 0.8
+        assert prep["vram_preserve"]["ram_safe_for_warm_suspend"] is True
+        assert any(m == "POST" and "/unload?wait=15" in u for m, u, _ in strata_calls)
+
+        # 5. Lazy wake (default): handle_resume does NOT call POST /load
+        strata_calls.clear()
+        await pm.handle_resume()
+        await asyncio.sleep(0.05)
+        assert not any(m == "POST" and "/load" in u for m, u, _ in strata_calls)
+        assert strata_state["loaded"] is False
+
+        # 6. Eager wake: when power_strata_reload_on_wake=True, handle_resume calls POST /load in bg
+        cfg.power_strata_reload_on_wake = True
+        pm._last_resume_wall = None
+        pm._last_resume_mono = None
+        await pm.handle_resume()
+        await asyncio.sleep(0.05)
+        assert any(m == "POST" and "/load" in u for m, u, _ in strata_calls)
+        assert strata_state["loaded"] is True
+    finally:
+        await pm.shutdown()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_slot0_skips_when_strata_in_standby_and_quota_reports_standby(tmp_path: Path) -> None:
+    from backend.models import Slot0SessionTitleSchema
+    from backend.presentation.llama_slot0 import LlamaSlot0Client
+    from backend.provider_quota import parse_local_gpu_quota_payloads
+
+    chat_hits = 0
+    strata_loaded = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chat_hits
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok", "service": "strata", "loaded": strata_loaded})
+        if request.url.path == "/v1/chat/completions":
+            chat_hits += 1
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps({"title": "Clean Sleep Setup"})}}]},
+            )
+        return httpx.Response(404)
+
+    cfg = Settings(
+        home_dir=tmp_path / "state",
+        llm_backend="strata",
+        llama_server_url="http://127.0.0.1:8090/v1",
+        llama_model_name="DeepSeek-V4.1-Flash-1214",
+        llama_slot0_enabled=True,
+        llama_slot_isolation=False,
+    )
+    client = LlamaSlot0Client(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    try:
+        # Standby (loaded=False): Slot 0 skips cleanly without triggering a 70s reload
+        res_standby = await client.complete_structured(Slot0SessionTitleSchema, "Fix sleep hook")
+        assert res_standby is None
+        assert chat_hits == 0
+
+        # Loaded (loaded=True): Slot 0 runs normally
+        strata_loaded = True
+        client._strata_loaded_cache = None
+        res_loaded = await client.complete_structured(Slot0SessionTitleSchema, "Fix sleep hook")
+        assert res_loaded is not None
+        assert res_loaded.title == "Clean Sleep Setup"
+        assert chat_hits == 1
+    finally:
+        await client.close()
+
+    # Quota card surfaces Standby when Strata is unloaded
+    quota = parse_local_gpu_quota_payloads(
+        configured_model="DeepSeek-V4.1-Flash-1214",
+        configured_context_limit=1048576,
+        llama_online=True,
+        props={"service": "strata", "strata_loaded": False},
+        slots=[],
+        opencode_stats=None,
+        backend="strata",
+    )
+    assert quota.status == "ok"
+    assert quota.plan == "Standby"
+    assert "Standby" in (quota.subtitle or "")

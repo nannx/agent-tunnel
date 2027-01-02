@@ -21,6 +21,8 @@ def _settings(model: str) -> Settings:
 
 
 def test_id_and_label_follow_model() -> None:
+    assert local_agent_id_for_model("DeepSeek-V4.1-Flash-1214") == "deepseek"
+    assert local_agent_label_for_model("DeepSeek-V4.1-Flash-1214") == "DeepSeek"
     assert local_agent_id_for_model("Qwen4-35B-A3B") == "qwen4"
     assert local_agent_label_for_model("Qwen4-35B-A3B") == "Qwen 4"
     assert local_agent_id_for_model("Muse-Glimmer-1.5-30B-Uncensored") == "glimmer"

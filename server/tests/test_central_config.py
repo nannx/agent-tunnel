@@ -370,3 +370,108 @@ extra_args = ["--ctx-checkpoints", "4"]
     assert "config file not found" in missing.stderr.lower()
 
 
+async def test_strata_backend_profile_and_server_integration(tmp_path: Path, monkeypatch) -> None:
+    """Verify backend='strata' profile resolution, DeepSeek identity, Slot0 reasoning_effort, and Strata quota card."""
+    import json
+    import httpx
+    from backend.models import Slot0SessionTitleSchema
+    from backend.presentation.llama_slot0 import LlamaSlot0Client
+    from backend.provider_quota import ProviderQuotaService
+
+    strata_cfg = tmp_path / "strata-dsv41.json"
+    strata_cfg.write_text(
+        json.dumps(
+            {
+                "model_name": "deepseek-v4.1-flash-gsq-rco-iq2_xxs",
+                "dsv41_dspark": str(tmp_path / "dspark.gguf"),
+                "dsv41_mmproj": str(tmp_path / "mmproj.gguf"),
+                "args": ["--model", str(tmp_path / "shard1.gguf"), "--max-context", "1048576"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    toml_path = tmp_path / "agent-tunnel.toml"
+    toml_path.write_text(
+        f"""
+[llm]
+enabled = true
+base_url = "http://127.0.0.1:8090/v1"
+model = "DeepSeek-V4.1-Flash-1214"
+context_limit = 1048576
+slot_isolation = false
+slot0_enabled = true
+slot0_reasoning_effort = "low"
+worker_reasoning_effort = "high"
+
+[llm.models."DeepSeek-V4.1-Flash-1214"]
+backend = "strata"
+bin = "/usr/local/bin/strata"
+strata_config = "{strata_cfg}"
+host = "127.0.0.1"
+port = 8090
+slot_isolation = false
+""",
+        encoding="utf-8",
+    )
+
+    raw = load_central_config(toml_path)
+    spec = resolve_llama_launch_spec(raw, repo_root=tmp_path)
+    assert spec["backend"] == "strata"
+    assert spec["strata_config"] == str(strata_cfg)
+    assert spec["gguf"] == str(tmp_path / "shard1.gguf")
+    assert spec["model_draft"] == str(tmp_path / "dspark.gguf")
+    assert spec["mmproj"] == str(tmp_path / "mmproj.gguf")
+    assert spec["ld_library_path"] == ""
+    assert spec["argv"][:4] == ["/usr/local/bin/strata", "serve", "--profile", str(strata_cfg)]
+    assert "--port" in spec["argv"] and "8090" in spec["argv"]
+
+    monkeypatch.setenv("AGENT_TUNNEL_CONFIG", str(toml_path))
+    cfg = Settings(_env_file=None, home_dir=tmp_path / "state")
+    assert cfg.llm_backend == "strata"
+    assert cfg.llama_slot_isolation is False
+    assert cfg.local_agent_id == "deepseek"
+    assert cfg.local_agent_label == "DeepSeek"
+    assert cfg.power_strata_unload_on_sleep is True
+    assert cfg.power_strata_reload_on_wake is False
+
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/health"):
+            return httpx.Response(200, json={"status": "ok", "service": "strata", "max_context": 1048576})
+        if request.url.path.endswith("/props"):
+            return httpx.Response(
+                200,
+                json={
+                    "model_alias": "DeepSeek-V4.1-Flash-1214",
+                    "total_slots": 1,
+                    "default_generation_settings": {"n_ctx": 1048576},
+                },
+            )
+        if request.url.path.endswith("/slots"):
+            return httpx.Response(200, json=[{"id": 0, "n_ctx": 1048576, "is_processing": False}])
+        if request.url.path.endswith("/chat/completions"):
+            seen_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"title": "Strata Title"}'}}]})
+        return httpx.Response(404)
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        slot0 = LlamaSlot0Client(cfg, http_client=mock_http)
+        res = await slot0.complete_structured(Slot0SessionTitleSchema, "Test prompt")
+        assert res is not None and res.title == "Strata Title"
+        assert "id_slot" not in seen_payloads[-1]
+        assert "cache_prompt" not in seen_payloads[-1]
+        assert seen_payloads[-1]["reasoning_effort"] == "low"
+
+        quotas = ProviderQuotaService(cfg, http_client=mock_http)
+        card = await quotas._probe_local_gpu()
+        assert card.status == "ok"
+        assert card.context_limit == 1048576
+        assert card.total_slots == 1
+        assert card.groups[0].name == "DeepSeek-V4.1-Flash-1214"
+    finally:
+        await mock_http.aclose()
+
+
+

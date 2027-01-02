@@ -206,6 +206,7 @@ class PowerManager:
 
         self._monitor_task: asyncio.Task[None] | None = None
         self._dbus_task: asyncio.Task[None] | None = None
+        self._strata_reload_task: asyncio.Task[None] | None = None
         self._dbus_proc: asyncio.subprocess.Process | None = None
         self._last_vram_cache: tuple[float, VramPreserveStatus] | None = None
         self._shutting_down = False
@@ -278,19 +279,142 @@ class PowerManager:
 
     async def shutdown(self) -> None:
         self._shutting_down = True
-        for task in (self._monitor_task, self._dbus_task):
+        for task in (self._monitor_task, self._dbus_task, self._strata_reload_task):
             if task and not task.done():
                 task.cancel()
         if self._dbus_proc is not None:
             proc = self._dbus_proc
             self._dbus_proc = None
             await terminate_process_group(proc, grace_seconds=1.0)
-        tasks = [t for t in (self._monitor_task, self._dbus_task) if t is not None]
+        tasks = [t for t in (self._monitor_task, self._dbus_task, self._strata_reload_task) if t is not None]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.sleep_inhibitor.release("__power_policy__")
         if self._owns_http:
             await self._http.aclose()
+
+    # -----------------------------------------------------------------------
+    # Strata Lifecycle Helpers (Pre-Sleep Unload / Optional Wake Reload)
+    # -----------------------------------------------------------------------
+
+    def _strata_root_url(self) -> str | None:
+        raw = (self.settings.llama_server_url or "").strip().rstrip("/")
+        if not raw:
+            return None
+        if raw.endswith("/v1"):
+            raw = raw[:-3].rstrip("/")
+        return raw
+
+    def _is_strata_backend(self) -> bool:
+        return (
+            bool(self.settings.llm_configured)
+            and (self.settings.llm_backend or "").strip().lower() == "strata"
+        )
+
+    def _should_unload_strata_on_sleep(self) -> bool:
+        return self._is_strata_backend() and bool(self.settings.power_strata_unload_on_sleep)
+
+    def _strata_headers(self, *, json_body: bool = False) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        if self.settings.llama_api_key:
+            headers["Authorization"] = f"Bearer {self.settings.llama_api_key}"
+        return headers
+
+    async def _probe_strata_loaded(self) -> bool | None:
+        root = self._strata_root_url()
+        if not root:
+            return None
+        try:
+            res = await self._http.get(
+                f"{root}/health",
+                headers=self._strata_headers(json_body=False) or None,
+                timeout=2.0,
+            )
+            if res.status_code != 200:
+                return None
+            body = res.json()
+            if isinstance(body, dict) and isinstance(body.get("loaded"), bool):
+                return body["loaded"]
+        except Exception:
+            return None
+        return None
+
+    async def unload_strata_for_sleep(self) -> dict[str, Any]:
+        """Ask Strata to cleanly unload its GPU VRAM + host RAM expert store before S3 suspend."""
+        if not self._should_unload_strata_on_sleep():
+            return {"applicable": False, "unloaded": None, "status": None}
+        root = self._strata_root_url()
+        if not root:
+            return {"applicable": False, "unloaded": None, "status": None}
+
+        if self._strata_reload_task and not self._strata_reload_task.done():
+            self._strata_reload_task.cancel()
+
+        wait_sec = max(1, int(round(float(self.settings.power_strata_unload_wait_sec))))
+        url = f"{root}/unload?wait={wait_sec}"
+        try:
+            res = await self._http.post(
+                url,
+                json={},
+                headers=self._strata_headers(json_body=True),
+                timeout=max(5.0, float(wait_sec) + 10.0),
+            )
+            body = res.json() if res.content else {}
+            status = str(body.get("status") or "").strip() if isinstance(body, dict) else ""
+            if res.status_code == 200 and status in ("unloaded", "not loaded"):
+                self._last_vram_cache = None
+                logger.info("Strata pre-sleep unload succeeded (status=%s)", status)
+                return {"applicable": True, "unloaded": True, "status": status}
+            if res.status_code == 409 or status == "busy":
+                logger.warning("Strata pre-sleep unload returned busy (HTTP %s)", res.status_code)
+                return {"applicable": True, "unloaded": False, "status": "busy"}
+            logger.warning(
+                "Strata pre-sleep unload returned unexpected response (HTTP %s, status=%s)",
+                res.status_code,
+                status or "unknown",
+            )
+            return {
+                "applicable": True,
+                "unloaded": False,
+                "status": status or f"http_{res.status_code}",
+            }
+        except httpx.ConnectError:
+            logger.debug("Strata pre-sleep unload skipped: endpoint %s unreachable (offline)", root)
+            return {"applicable": True, "unloaded": None, "status": "offline"}
+        except Exception as exc:
+            logger.warning("Strata pre-sleep unload failed: %s", exc)
+            return {"applicable": True, "unloaded": False, "status": "error"}
+
+    def _schedule_strata_reload(self) -> None:
+        if not self._is_strata_backend() or not self.settings.power_strata_reload_on_wake:
+            return
+        if self._strata_reload_task and not self._strata_reload_task.done():
+            return
+        self._strata_reload_task = asyncio.create_task(self._run_strata_reload())
+
+    async def _run_strata_reload(self) -> None:
+        root = self._strata_root_url()
+        if not root:
+            return
+        try:
+            logger.info("Triggering eager background Strata POST /load after system resume")
+            res = await self._http.post(
+                f"{root}/load",
+                json={},
+                headers=self._strata_headers(json_body=True),
+                timeout=180.0,
+            )
+            self._last_vram_cache = None
+            if res.status_code == 200:
+                logger.info("Strata post-resume reload completed (HTTP 200)")
+            else:
+                logger.warning("Strata post-resume reload returned HTTP %s", res.status_code)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning("Strata post-resume reload failed: %s", exc)
 
     # -----------------------------------------------------------------------
     # Status & Eligibility Evaluation
@@ -461,15 +585,17 @@ class PowerManager:
                     pi_synced = gateway_notified
                 else:
                     pi_synced = await self._sync_schedule_to_pi(wake_epoch)
+            strata_res = await self.unload_strata_for_sleep()
             vram = await self._get_cached_vram_status(force=True)
             logger.info(
-                "Pre-sleep prepared: next_due=%s wake_epoch=%s rtc_ok=%s pi_synced=%s gateway_notified=%s tmpfs_mounted=%s",
+                "Pre-sleep prepared: next_due=%s wake_epoch=%s rtc_ok=%s pi_synced=%s gateway_notified=%s tmpfs_mounted=%s strata_unload=%s",
                 next_due,
                 wake_epoch,
                 rtc_ok,
                 pi_synced,
                 gateway_notified,
                 vram.tmpfs_mounted,
+                strata_res["status"],
             )
             result = {
                 "next_due_at": next_due,
@@ -477,6 +603,8 @@ class PowerManager:
                 "rtc_armed": rtc_ok,
                 "pi_synced": pi_synced,
                 "gateway_notified": bool(gateway_notified),
+                "strata_unloaded": strata_res["unloaded"],
+                "strata_unload_status": strata_res["status"],
                 "vram_preserve": vram.model_dump(),
             }
             self._last_prepare_cache = (now, mono, result)
@@ -523,6 +651,8 @@ class PowerManager:
                     await self.on_resume()
                 except Exception:
                     logger.exception("Error in PowerManager on_resume callback")
+            if self._is_strata_backend() and self.settings.power_strata_reload_on_wake:
+                self._schedule_strata_reload()
 
     async def notify_gateway_hello(self, reason: str = "resume") -> bool:
         """Notify the 24/7 gateway that this worker is awake (best-effort, never raises)."""
@@ -559,6 +689,15 @@ class PowerManager:
                 f"Cannot sleep while {len(active_agents)} agent(s) are active (pass force=true to override)"
             )
         prep = await self.prepare_for_sleep()
+        if (
+            not force
+            and self._should_unload_strata_on_sleep()
+            and prep.get("strata_unloaded") is False
+        ):
+            raise RuntimeError(
+                f"Strata could not unload before sleep (status={prep.get('strata_unload_status')}); "
+                "pass force=true to override"
+            )
 
         async def _delayed_suspend() -> None:
             self._suspend_in_progress = True
@@ -637,7 +776,27 @@ class PowerManager:
                         self._last_suspend_attempt_at = now_wall
                         self._suspend_in_progress = True
                         try:
-                            await self.prepare_for_sleep()
+                            prep = await self.prepare_for_sleep()
+                            prep_vram = prep.get("vram_preserve") if isinstance(prep, dict) else None
+                            if (
+                                self._should_unload_strata_on_sleep()
+                                and prep.get("strata_unloaded") is False
+                            ):
+                                logger.warning(
+                                    "Aborting auto-sleep: Strata pre-sleep unload failed/busy (status=%s)",
+                                    prep.get("strata_unload_status"),
+                                )
+                                self._suspend_in_progress = False
+                                continue
+                            if (
+                                isinstance(prep_vram, dict)
+                                and prep_vram.get("ram_safe_for_warm_suspend") is False
+                            ):
+                                logger.warning(
+                                    "Aborting auto-sleep: insufficient RAM headroom after pre-sleep prep"
+                                )
+                                self._suspend_in_progress = False
+                                continue
                             await self.sleep_inhibitor.shutdown()
                             ok = await self._suspend_runner()
                             if not ok:
@@ -739,13 +898,22 @@ class PowerManager:
         vram_used_gib = await probe_total_vram_used_gib()
         mem_avail_gib = read_mem_available_gib()
 
+        strata_backend = self._is_strata_backend()
+        strata_unload = self._should_unload_strata_on_sleep()
+        strata_loaded = await self._probe_strata_loaded() if strata_backend else None
+
         ram_safe: bool | None = None
         using_tmpfs = bool(temp_path and Path(temp_path) == tmpfs_path and tmpfs_mounted)
         if using_tmpfs and vram_used_gib is not None and mem_avail_gib is not None:
-            headroom = float(self.settings.power_vram_ram_headroom_gib)
-            fits_ram = mem_avail_gib >= (vram_used_gib + headroom)
-            fits_tmpfs = tmpfs_size_gib is None or tmpfs_size_gib >= (vram_used_gib + 2.0)
-            ram_safe = fits_ram and fits_tmpfs
+            if strata_unload and strata_loaded is True:
+                # Strata releases both GPU VRAM (~45 GiB) and host RAM expert store (~66–74 GiB)
+                # via POST /unload before nvidia-suspend.service snapshots remaining desktop VRAM.
+                ram_safe = tmpfs_size_gib is None or tmpfs_size_gib >= 2.0
+            else:
+                headroom = float(self.settings.power_vram_ram_headroom_gib)
+                fits_ram = mem_avail_gib >= (vram_used_gib + headroom)
+                fits_tmpfs = tmpfs_size_gib is None or tmpfs_size_gib >= (vram_used_gib + 2.0)
+                ram_safe = fits_ram and fits_tmpfs
 
         return VramPreserveStatus(
             configured_temp_path=temp_path,
@@ -756,6 +924,8 @@ class PowerManager:
             vram_used_gib=vram_used_gib,
             mem_available_gib=mem_avail_gib,
             ram_safe_for_warm_suspend=ram_safe,
+            strata_unload_on_sleep=strata_unload,
+            strata_loaded=strata_loaded,
         )
 
     async def _default_check_local_activity(self) -> list[str]:

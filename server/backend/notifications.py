@@ -88,8 +88,23 @@ class NotificationDispatcher:
         if not self.settings.ntfy_enabled:
             return
         url = f"{self.settings.ntfy_base_url.rstrip('/')}/{self.settings.ntfy_topic}"
+        # HTTP/1.1 header values must be ASCII; normalize common punctuation and strip other non-ASCII
+        safe_title = (
+            title[:120]
+            .replace("\u2026", "...")
+            .replace("\u2014", "-")
+            .replace("\u2013", "-")
+            .replace("\u2018", "'")
+            .replace("\u2019", "'")
+            .replace("\u201c", '"')
+            .replace("\u201d", '"')
+            .encode("ascii", "ignore")
+            .decode("ascii")
+            .strip()
+            or "agent-tunnel"
+        )
         headers = {
-            "Title": title[:120],
+            "Title": safe_title[:120],
             "Priority": priority,
             "Tags": tags,
         }

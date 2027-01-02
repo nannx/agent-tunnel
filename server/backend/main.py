@@ -174,6 +174,11 @@ def create_app(
             f"Woke @{schedule.target_agent_id}: {schedule.prompt[:220]}",
         )
 
+    relay_host = "127.0.0.1" if cfg.bind_host in ("", "0.0.0.0", "::") else cfg.bind_host
+    if ":" in relay_host and not relay_host.startswith("["):
+        relay_host = f"[{relay_host}]"
+    llama_worker_relay_url = f"http://{relay_host}:{cfg.bind_port}/internal/llama-worker/v1"
+
     hub = SessionHub(
         settings=cfg,
         store=store,
@@ -186,6 +191,7 @@ def create_app(
         on_schedule_fired=on_schedule_fired,
         driver_factory=driver_factory,
         gpu_scheduler=gpu_scheduler,
+        llama_worker_relay_url=llama_worker_relay_url,
         llama_worker_relay_token=worker_relay.relay_token,
     )
     blackboard_mcp.on_invoke_subagent = hub.invoke_subagent

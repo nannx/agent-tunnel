@@ -46,7 +46,8 @@ worker_slot_id = 1
 slot0_reasoning_effort = "low"
 worker_reasoning_effort = "xhigh"
 
-# Shared local `llama-server` defaults (used by `scripts/llama-server-launch.py` & `agent-tunnel-llama.service`).
+# Shared local inference defaults (used by `scripts/llama-server-launch.py` & `agent-tunnel-llm.service`).
+# Supports both `backend = "strata"` (`strata serve`) and `backend = "llama"` (`llama-server`).
 # Uncomment and define one or more `[llm.models."<profile>"]` blocks for 1-command model switching:
 # [llm.local]
 # bin = ".state/bin/llama/llama-server"
@@ -59,6 +60,20 @@ worker_reasoning_effort = "xhigh"
 # ngl = 99
 # cache_type_k = "q8_0"
 # cache_type_v = "q8_0"
+#
+# [llm.models."DeepSeek-V4.1-Flash-1214"]
+# backend = "strata"
+# local_provider = "dsh"
+# bin = "~/.local/bin/strata"
+# strata_config = "~/.local/share/strata/install/strata-deepseek-v4.1-flash-gsq-rco-iq2_xxs.json"
+# host = "127.0.0.1"
+# port = 8090
+# context_limit = 1048576
+# slot_isolation = false
+# slot0_reasoning_effort = "none"
+# slot0_timeout_sec = 240
+# slot0_visualize_enabled = false
+# worker_reasoning_effort = "high"
 #
 # [llm.models."Muse-Glimmer-1.5-30B-Uncensored"]
 # gguf = ".state/models/Muse-Glimmer-1.5-30B-Uncensored-GGUF/Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive-Q6_K_P.gguf"
@@ -87,6 +102,10 @@ rtc_lead_sec = 45
 vram_tmpfs_path = "/run/nvidia-vram"
 vram_tmpfs_size = "56G"
 vram_ram_headroom_gib = 8.0
+# When using backend = "strata", cleanly unload VRAM + RAM expert store before S3 sleep
+# (prevents OOM/swap thrash on large hybrid MoE models) and reload lazily on demand after wake.
+strata_unload_on_sleep = true
+strata_reload_on_wake = false
 check_local_activity = true
 
 [gateway]

@@ -50,6 +50,8 @@ def local_agent_id_for_model(model: str) -> str:
     restart), and presets / provider metadata / MCP hints all derive from it.
     """
     m = (model or "").strip().lower()
+    if "deepseek" in m:
+        return "deepseek"
     if "glimmer" in m:
         return "glimmer"
     if "qwen" in m:
@@ -62,9 +64,12 @@ def local_agent_label_for_model(model: str) -> str:
     """Human display label for the local-GPU worker, derived from the same model.
 
     e.g. ``Qwen4-35B-A3B`` -> ``Qwen 4``, ``Muse-Glimmer-1.5-30B-Uncensored`` ->
-    ``Glimmer``. Falls back to a title-cased slug for any other model.
+    ``Glimmer``, ``DeepSeek-V4.1-Flash-1214`` -> ``DeepSeek``. Falls back to a
+    title-cased slug for any other model.
     """
     m = (model or "").strip().lower()
+    if "deepseek" in m:
+        return "DeepSeek"
     if "glimmer" in m:
         return "Glimmer"
     if "qwen4" in m:
@@ -144,8 +149,10 @@ class Settings(BaseSettings):
     runtime_dir: Path | None = None
     registered_repos: list[Path] = Field(default_factory=list)
 
-    # Optional external OpenAI-compatible LLM endpoint (llama.cpp, vLLM, Ollama, remote GPU host)
+    # Optional external OpenAI-compatible LLM endpoint (Strata, llama.cpp, vLLM, Ollama, remote GPU host)
     # Leave empty/None to run server/ completely orthogonal to any local or external LLM.
+    llm_backend: str = "llama"
+    local_agent_provider: str = "opencode"
     llama_server_url: str | None = None
     llama_api_key: str | None = None
     llama_model_name: str = "Qwen4-35B-A3B"
@@ -154,6 +161,7 @@ class Settings(BaseSettings):
     llama_slot0_reasoning_effort: str = "low"
     llama_slot0_timeout_sec: float = 120.0
     llama_slot0_enabled: bool = True
+    llama_slot0_visualize_enabled: bool | None = None
     max_concurrent_local_agents: int = 1
     llama_worker_slot_id: int = 1
     llama_worker_reasoning_effort: str = "xhigh"
@@ -180,6 +188,16 @@ class Settings(BaseSettings):
             [PROJECT_ROOT / ".state" / "bin" / "opencode", Path.home() / ".local" / "bin" / "opencode"],
         )
     )
+    dsh_bin: str = Field(
+        default_factory=lambda: _detect_bin(
+            "dsh",
+            [
+                PROJECT_ROOT / ".state" / "bin" / "dsh",
+                PROJECT_ROOT / ".state" / "dsh" / "node_modules" / ".bin" / "dsh",
+                Path.home() / ".local" / "bin" / "dsh",
+            ],
+        )
+    )
     # Declarative custom ACP agents from `[agents.<id>]` in agent-tunnel.toml
     custom_agents: dict[str, dict[str, Any]] = Field(default_factory=dict)
     gh_bin: str = "gh"
@@ -203,6 +221,9 @@ class Settings(BaseSettings):
     power_rtc_wakealarm_path: Path = Path("/sys/class/rtc/rtc0/wakealarm")
     power_vram_tmpfs_path: Path = Path("/run/nvidia-vram")
     power_vram_ram_headroom_gib: float = 8.0
+    power_strata_unload_on_sleep: bool = True
+    power_strata_reload_on_wake: bool = False
+    power_strata_unload_wait_sec: float = 20.0
     power_check_local_activity: bool = True
     power_poll_interval_sec: float = 15.0
     wake_service_url: str | None = None
@@ -266,6 +287,27 @@ class Settings(BaseSettings):
     def local_agent_model(self) -> str:
         """Configured llama model alias for the local-GPU worker (single source)."""
         return self.llama_model_name or "local"
+
+    @property
+    def effective_local_provider(self) -> str:
+        """Active local-GPU ACP provider id ('dsh' or 'opencode')."""
+        raw = (self.local_agent_provider or "opencode").strip().lower()
+        return raw if raw in ("dsh", "opencode") else "opencode"
+
+    @property
+    def effective_slot0_visualize_enabled(self) -> bool:
+        """Whether automatic post-turn Slot-0 HTML synthesis runs.
+
+        On single-slot Strata (`slot_isolation=False`), full Visualize HTML synthesis at
+        ~1-2 tok/s holds the sole GPU slot for minutes; default to False there while
+        keeping short Slot-0 helpers (titles, gate risk, decision chips) active and
+        letting agents update Visualize directly via `board_update_visualize`.
+        """
+        if self.llama_slot0_visualize_enabled is not None:
+            return bool(self.llama_slot0_visualize_enabled)
+        if (self.llm_backend or "").strip().lower() == "strata" and not self.llama_slot_isolation:
+            return False
+        return True
 
     @property
     def effective_notification_base_url(self) -> str:

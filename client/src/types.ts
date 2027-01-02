@@ -209,6 +209,8 @@ export interface VramPreserveStatus {
   vram_used_gib?: number | null;
   mem_available_gib?: number | null;
   ram_safe_for_warm_suspend?: boolean | null;
+  strata_unload_on_sleep?: boolean;
+  strata_loaded?: boolean | null;
 }
 
 export interface PowerStatusSnapshot {

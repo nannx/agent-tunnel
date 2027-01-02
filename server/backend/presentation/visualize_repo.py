@@ -766,65 +766,74 @@ class VisualizeEngine:
         force: bool = False,
     ) -> VisualizationRecord | None:
         """Iteratively evolve Visualize HTML via Qwen 4 Slot 0 without clobbering rich agent reports."""
+        if await self.store.get_session(session.id) is None:
+            return None
+
         prev_rec = await self.store.get_visualization(session.id)
         # Preserve rich custom HTML authored directly by a working agent during automatic post-turn runs;
         # the working agent maintains it via `board_update_visualize` or user can click ↻ Refresh (force=True).
         if not force and prev_rec and prev_rec.author != "snapshot" and not is_slot0_author(prev_rec.author):
             return prev_rec
 
-        agents = await self.store.list_agents(session.id)
-        board = await self.store.list_blackboard_items(session.id, limit=15)
-        events = await self.store.get_recent_chat_entries(session.id, limit=120)
-
-        goal = session.title
-        transcript: list[dict[str, Any]] = []
-        for ev in events:
-            if ev.kind == "chat_entry" and ev.raw_payload:
-                et = ev.raw_payload.get("entry_type")
-                if et == "user_prompt":
-                    text = str(ev.raw_payload.get("text") or "")
-                    if ev.raw_payload.get("is_initial"):
-                        goal = text
-                    transcript.append({"role": "user", "target": ev.raw_payload.get("target"), "text": text[:1200]})
-                elif et == "agent_message":
-                    transcript.append(
-                        {"role": "assistant", "agent": ev.agent_id, "text": str(ev.raw_payload.get("text") or "")[:2000]}
-                    )
-                elif et == "diff":
-                    transcript.append(
-                        {"role": "diff", "agent": ev.agent_id, "files": [f.get("path") for f in (ev.raw_payload.get("files") or [])[:15]]}
-                    )
-
-        agents_summary = [
-            {
-                "id": a.id,
-                "provider": a.provider,
-                "role": a.role,
-                "state": a.state,
-                "tools": a.tool_count,
-                "activity": a.current_activity,
-            }
-            for a in agents
-        ]
-
-        # Extract inner <article> of previous HTML if present so Slot 0 evolves cleanly without repeating boilerplate
-        prev_body: str | None = None
-        if prev_rec and prev_rec.html and prev_rec.author != "snapshot":
-            m = re.search(r"(?is)<body[^>]*>(.*)</body>", prev_rec.html)
-            prev_body = m.group(1).strip() if m else prev_rec.html
-
         started_version = prev_rec.version if prev_rec else 0
 
-        res = await self.slot0.synthesize_visualize_html(
-            session_title=session.title,
-            session_goal=goal,
-            previous_html=prev_body,
-            agents_summary=agents_summary,
-            chat_transcript=transcript,
-            board_notes=[f"{b.sender}: {b.summary}" for b in board],
-            diff_files=diff_files or [],
-        )
-        # Re-check latest version after async Slot 0 await (prevents stale background task clobbering newer agent updates)
+        res = None
+        if force or self.settings.effective_slot0_visualize_enabled:
+            agents = await self.store.list_agents(session.id)
+            board = await self.store.list_blackboard_items(session.id, limit=15)
+            events = await self.store.get_recent_chat_entries(session.id, limit=120)
+
+            goal = session.title
+            transcript: list[dict[str, Any]] = []
+            for ev in events:
+                if ev.kind == "chat_entry" and ev.raw_payload:
+                    et = ev.raw_payload.get("entry_type")
+                    if et == "user_prompt":
+                        text = str(ev.raw_payload.get("text") or "")
+                        if ev.raw_payload.get("is_initial"):
+                            goal = text
+                        transcript.append({"role": "user", "target": ev.raw_payload.get("target"), "text": text[:1200]})
+                    elif et == "agent_message":
+                        transcript.append(
+                            {"role": "assistant", "agent": ev.agent_id, "text": str(ev.raw_payload.get("text") or "")[:2000]}
+                        )
+                    elif et == "diff":
+                        transcript.append(
+                            {"role": "diff", "agent": ev.agent_id, "files": [f.get("path") for f in (ev.raw_payload.get("files") or [])[:15]]}
+                        )
+
+            agents_summary = [
+                {
+                    "id": a.id,
+                    "provider": a.provider,
+                    "role": a.role,
+                    "state": a.state,
+                    "tools": a.tool_count,
+                    "activity": a.current_activity,
+                }
+                for a in agents
+            ]
+
+            # Extract inner <article> of previous HTML if present so Slot 0 evolves cleanly without repeating boilerplate
+            prev_body: str | None = None
+            if prev_rec and prev_rec.html and prev_rec.author != "snapshot":
+                m = re.search(r"(?is)<body[^>]*>(.*)</body>", prev_rec.html)
+                prev_body = m.group(1).strip() if m else prev_rec.html
+
+            res = await self.slot0.synthesize_visualize_html(
+                session_title=session.title,
+                session_goal=goal,
+                previous_html=prev_body,
+                agents_summary=agents_summary,
+                chat_transcript=transcript,
+                board_notes=[f"{b.sender}: {b.summary}" for b in board],
+                diff_files=diff_files or [],
+            )
+
+        # Re-check session existence & latest version after async Slot 0 await
+        # (prevents FK errors if the session was deleted mid-request or stale tasks clobbering newer updates)
+        if await self.store.get_session(session.id) is None:
+            return None
         latest_now = await self.store.get_visualization(session.id)
         if not force and latest_now and latest_now.version > started_version:
             return latest_now

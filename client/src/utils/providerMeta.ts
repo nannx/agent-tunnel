@@ -2,6 +2,7 @@ import type { ProviderDescriptor } from '../types';
 
 export const DEFAULT_PROVIDERS: ProviderDescriptor[] = [
   { id: 'agy', display_name: 'Antigravity', local_gpu: false, requires_llm: false, available: true, accent: 'sky', builtin: true },
+  { id: 'dsh', display_name: 'DeepSeek Harness', local_gpu: true, requires_llm: true, available: true, accent: 'indigo', builtin: true },
   { id: 'opencode', display_name: 'OpenCode', local_gpu: true, requires_llm: true, available: true, accent: 'violet', builtin: true },
   { id: 'codex', display_name: 'Codex', local_gpu: false, requires_llm: false, available: true, accent: 'emerald', builtin: true },
 ];
@@ -40,6 +41,7 @@ function resolveAccent(provider?: string, providers?: ProviderDescriptor[]): str
   if (!provider) return 'slate';
   if (provider === 'agy') return 'sky';
   if (provider === 'codex') return 'emerald';
+  if (provider === 'dsh') return 'indigo';
   if (provider === 'opencode') return 'violet';
   const match = providers?.find((p) => p.id === provider);
   if (match?.accent && ACCENT_BADGE[match.accent]) return match.accent;
@@ -64,12 +66,22 @@ export function localAgentMeta(providers?: ProviderDescriptor[]): {
   label: string;
   model: string;
 } {
-  const opencode = providers?.find((p) => p.id === 'opencode');
+  const local =
+    providers?.find((p) => p.local_gpu && Boolean(p.default_agent_id))
+    ?? providers?.find((p) => p.id === 'opencode' || p.id === 'dsh');
   return {
-    id: opencode?.default_agent_id || 'local',
-    label: opencode?.default_agent_label || 'Local',
-    model: opencode?.default_model || '',
+    id: local?.default_agent_id || 'local',
+    label: local?.default_agent_label || 'Local',
+    model: local?.default_model || '',
   };
+}
+
+/** Display name of the active local-GPU harness (e.g. 'DeepSeek Harness' or 'OpenCode'). */
+export function localProviderLabel(providers?: ProviderDescriptor[]): string {
+  const active =
+    providers?.find((p) => p.local_gpu && Boolean(p.default_agent_id))
+    ?? providers?.find((p) => p.id === 'opencode' || p.id === 'dsh');
+  return active?.display_name || 'OpenCode';
 }
 
 export function defaultAgentOption(p: ProviderDescriptor): {
@@ -83,17 +95,17 @@ export function defaultAgentOption(p: ProviderDescriptor): {
   // Local-GPU worker id/label follow the configured llama model, as
   // advertised by the server (Settings.local_agent_id / local_agent_label
   // via ProviderDescriptor.default_agent_*). Fall back to the provider id
-  // only when an older server omits them — never hard-code qwen4/glimmer.
-  if (p.id === 'opencode') {
+  // when a secondary local harness or older server omits them.
+  if (p.local_gpu) {
     const baseId = p.default_agent_id || p.id;
-    return { provider: 'opencode', label: `+ ${baseId}`, baseId, role: 'local_worker', available: p.available };
+    return { provider: p.id, label: `+ ${baseId}`, baseId, role: 'local_worker', available: p.available };
   }
   if (p.id === 'codex') return { provider: 'codex', label: '+ codex', baseId: 'codex', role: 'reviewer', available: p.available };
   return {
     provider: p.id,
     label: `+ ${p.id}`,
     baseId: p.id,
-    role: p.local_gpu ? 'local_worker' : 'specialist',
+    role: 'specialist',
     available: p.available,
   };
 }

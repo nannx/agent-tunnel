@@ -40,48 +40,62 @@ logger = logging.getLogger(__name__)
 
 DriverFactory = Callable[[SessionRecord, AgentRecord, str, str], AgentDriver]
 
-def _build_session_mcp_hint(local_id: str = "qwen4", local_label: str = "Qwen 4") -> str:
+def _build_session_mcp_hint(
+    local_id: str = "qwen4",
+    local_label: str = "Qwen 4",
+    local_provider: str = "opencode",
+) -> str:
     """Workspace hint, with the local-GPU delegation target derived from the
     configured llama model (``Settings.local_agent_id`` / ``local_agent_label``).
     ``_SESSION_MCP_HINT`` below is the Qwen4-default rendering kept for
     back-compat/tests; live sessions use :meth:`SessionHub._workspace_hint`."""
+    delegation_clause = (
+        f"Proactively delegate high-leverage local work via `board_invoke_subagent(provider=\"{local_provider}\", agent_id=\"{local_id}\", wait=false|true, timeout_sec=600, prompt=...)` "
+        "when handling: (a) parallel second-opinion code/security reviews of large diffs (`wait=false` while you continue), "
+        "(b) 100k+ token codebase/log/SQLite forensic scans across many files, "
+        "(c) privacy-sensitive local file processing, or "
+        "(d) deep background analysis/sweeps where ~1.5 tok/s local reasoning is a strength. "
+        "Prefer `wait=false` for parallel work so you don't block the user; keep fast targeted edits, high-level architecture, final synthesis, and Visualize updates in the lead agent.\n"
+        if local_provider == "dsh"
+        else f"Proactively delegate self-contained local work via `board_invoke_subagent(provider=\"{local_provider}\", agent_id=\"{local_id}\", prompt=...)` "
+        "when handling: (a) bulk codebase/log/SQLite scans across many files, "
+        "(b) running test suites and fixing mechanical/lint/type errors, "
+        "(c) multi-file boilerplate edits or test fixture generation, "
+        "(d) privacy-sensitive local file processing, or "
+        "(e) parallel second-opinion code/security reviews. Keep high-level architecture, final synthesis, and Visualize updates in the lead agent.\n"
+    )
     return (
-    "\n\n[agent-tunnel workspace instructions:\n"
-    "You have a `session_board` MCP server for this isolated session.\n"
-    "1. Maintain `Visualize` as a living HTML state: This session has a dedicated Git-versioned `Visualize` pane "
-    "beside `Chat` (or as a tab on mobile). Keep `Chat` concise and conversational, and treat `Visualize` as the "
-    "structured source of truth (`mode=\"progress\"` for engineering status/architecture/files/tests, or "
-    "`mode=\"report\"` for research/analysis/planning). Update `Visualize` via `board_update_visualize` whenever you "
-    "reach a meaningful milestone, complete research/design, or change state—not only when explicitly asked.\n"
-    "2. Evolve incrementally: Before updating an existing `Visualize` page, call `board_read_visualize` first so you "
-    "preserve valuable prior findings, tables, metrics, and decisions while refining or expanding them.\n"
-    "3. Visual & mobile design contract:\n"
-    "   - Prefer returning a clean semantic `<article class=\"viz-doc\">...</article>` fragment (the server wraps it "
-    "automatically with `./theme.css` and `./agent-tunnel-bridge.js`, guaranteeing crisp mobile layout and native "
-    "Light/Dark theme switching).\n"
-    "   - Built-in `./theme.css` classes: `.hero`, `.kpi-grid`, `.kpi` (`.label`/`.value`), `.card`, `.callout`, "
-    "`.split`, `.table-wrap` (wraps `<table>` for mobile horizontal scroll), `.checklist`, `.pill-row`, `.badge`, "
-    "`.badge-ok`, `.badge-warn`, `.badge-danger`, `.action-row`, `.action-btn`, `.mono`, `.muted`.\n"
-    "   - If you author a full standalone `<html>` document with custom CSS, link `./theme.css` or define CSS "
-    "variables for BOTH dark (`:root`) and light (`:root[data-theme=\"light\"]`) themes, avoid fixed pixel widths "
-    "wider than 360px, and wrap wide tables or charts in scrollable containers (`overflow-x: auto`).\n"
-    "   - Use responsive inline `<svg viewBox=\"...\">` diagrams/charts when visual structure helps (leave generous "
-    "padding inside the viewBox so labels never clip at the right edge); keep all numbers, files, and statuses "
-    "strictly grounded in verified work.\n"
-    "   - Always include 2–4 concrete next-step buttons at the bottom using "
-    "`<button class=\"action-btn\" data-chat-prompt=\"...\">Short label</button>` so the user can steer `Chat` in 1 tap.\n"
-    f"4. Local {local_label} delegation (`@{local_id}`, dual RTX 3090, 1M context, zero cloud quota cost): "
-    f"Proactively delegate self-contained local work via `board_invoke_subagent(provider=\"opencode\", agent_id=\"{local_id}\", prompt=...)` "
-    "when handling: (a) bulk codebase/log/SQLite scans across many files, "
-    "(b) running test suites and fixing mechanical/lint/type errors, "
-    "(c) multi-file boilerplate edits or test fixture generation, "
-    "(d) privacy-sensitive local file processing, or "
-    "(e) parallel second-opinion code/security reviews. Keep high-level architecture, final synthesis, and Visualize updates in the lead agent.\n"
-    "5. Scheduled wakeups (master agent): Use `board_schedule_wakeup(prompt=..., delay_seconds=... | run_at=...)` "
-    "whenever you want to set a persistent timer (e.g. recheck a stock tomorrow at 9:00 AM) that wakes you up in "
-    "this session with a pre-filled prompt—survives daemon restarts and auto-resumes your thread. Use "
-    "`board_list_schedules` to inspect upcoming timers (and the desktop's current local time) and "
-    "`board_cancel_schedule` to cancel one. Never run `sleep` in bash for delayed follow-ups.]"
+        "\n\n[agent-tunnel workspace instructions:\n"
+        "You have a `session_board` MCP server for this isolated session.\n"
+        "1. Maintain `Visualize` as a living HTML state: This session has a dedicated Git-versioned `Visualize` pane "
+        "beside `Chat` (or as a tab on mobile). Keep `Chat` concise and conversational, and treat `Visualize` as the "
+        "structured source of truth (`mode=\"progress\"` for engineering status/architecture/files/tests, or "
+        "`mode=\"report\"` for research/analysis/planning). Update `Visualize` via `board_update_visualize` whenever you "
+        "reach a meaningful milestone, complete research/design, or change state—not only when explicitly asked.\n"
+        "2. Evolve incrementally: Before updating an existing `Visualize` page, call `board_read_visualize` first so you "
+        "preserve valuable prior findings, tables, metrics, and decisions while refining or expanding them.\n"
+        "3. Visual & mobile design contract:\n"
+        "   - Prefer returning a clean semantic `<article class=\"viz-doc\">...</article>` fragment (the server wraps it "
+        "automatically with `./theme.css` and `./agent-tunnel-bridge.js`, guaranteeing crisp mobile layout and native "
+        "Light/Dark theme switching).\n"
+        "   - Built-in `./theme.css` classes: `.hero`, `.kpi-grid`, `.kpi` (`.label`/`.value`), `.card`, `.callout`, "
+        "`.split`, `.table-wrap` (wraps `<table>` for mobile horizontal scroll), `.checklist`, `.pill-row`, `.badge`, "
+        "`.badge-ok`, `.badge-warn`, `.badge-danger`, `.action-row`, `.action-btn`, `.mono`, `.muted`.\n"
+        "   - If you author a full standalone `<html>` document with custom CSS, link `./theme.css` or define CSS "
+        "variables for BOTH dark (`:root`) and light (`:root[data-theme=\"light\"]`) themes, avoid fixed pixel widths "
+        "wider than 360px, and wrap wide tables or charts in scrollable containers (`overflow-x: auto`).\n"
+        "   - Use responsive inline `<svg viewBox=\"...\">` diagrams/charts when visual structure helps (leave generous "
+        "padding inside the viewBox so labels never clip at the right edge); keep all numbers, files, and statuses "
+        "strictly grounded in verified work.\n"
+        "   - Always include 2–4 concrete next-step buttons at the bottom using "
+        "`<button class=\"action-btn\" data-chat-prompt=\"...\">Short label</button>` so the user can steer `Chat` in 1 tap.\n"
+        f"4. Local {local_label} delegation (`@{local_id}`, dual RTX 3090, 1M context, zero cloud quota cost): "
+        + delegation_clause
+        + "5. Scheduled wakeups (master agent): Use `board_schedule_wakeup(prompt=..., delay_seconds=... | run_at=...)` "
+        "whenever you want to set a persistent timer (e.g. recheck a stock tomorrow at 9:00 AM) that wakes you up in "
+        "this session with a pre-filled prompt—survives daemon restarts and auto-resumes your thread. Use "
+        "`board_list_schedules` to inspect upcoming timers (and the desktop's current local time) and "
+        "`board_cancel_schedule` to cancel one. Never run `sleep` in bash for delayed follow-ups.]"
     )
 
 
@@ -682,7 +696,7 @@ class SessionHub:
         session_id: str,
         *,
         caller: str | None = None,
-        provider: str = "opencode",
+        provider: str | None = None,
         prompt: str,
         agent_id: str | None = None,
         role: str = "subagent",
@@ -695,9 +709,10 @@ class SessionHub:
         if not session:
             raise KeyError(f"Session not found: {session_id}")
 
+        provider = (provider or self.settings.effective_local_provider).strip()
         default_id = (
             self.settings.local_agent_id
-            if provider == "opencode"
+            if self._is_local_gpu(provider)
             else f"{provider}_{uuid.uuid4().hex[:4]}"
         )
         raw_id = (agent_id or default_id).lstrip("@")
@@ -993,7 +1008,11 @@ class SessionHub:
 
     def _workspace_hint(self, session: SessionRecord) -> str:
         # Local-GPU delegation target follows the configured llama model.
-        hint = _build_session_mcp_hint(self.settings.local_agent_id, self.settings.local_agent_label)
+        hint = _build_session_mcp_hint(
+            self.settings.local_agent_id,
+            self.settings.local_agent_label,
+            self.settings.effective_local_provider,
+        )
         if not session.yolo_mode:
             return hint
         repo_note = f" (origin repo: `{session.repo_path}`)" if session.repo_path else ""
@@ -1161,17 +1180,18 @@ class SessionHub:
 
     def _default_preset_agents(self, preset: str) -> list[AgentSpec]:
         # Preset names are kept for API/back-compat; the local worker's chat id
-        # follows the configured llama model (e.g. @glimmer, not stale @qwen4).
+        # and provider follow the configured llama model profile (e.g. @deepseek via dsh).
         local_id = self.settings.local_agent_id
         local_model = self.settings.local_agent_model
+        local_provider = self.settings.effective_local_provider
         if preset == "agy_qwen4":
             return [
                 AgentSpec(id="agy", provider="agy", role="architect", worktree_mode="session_main"),
-                AgentSpec(id=local_id, provider="opencode", role="local_worker", model=local_model, worktree_mode="session_main"),
+                AgentSpec(id=local_id, provider=local_provider, role="local_worker", model=local_model, worktree_mode="session_main"),
             ]
         if preset == "local_qwen4":
             return [
-                AgentSpec(id=local_id, provider="opencode", role="local_worker", model=local_model, worktree_mode="session_main"),
+                AgentSpec(id=local_id, provider=local_provider, role="local_worker", model=local_model, worktree_mode="session_main"),
             ]
         if preset == "implement_review":
             return [

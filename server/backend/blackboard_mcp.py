@@ -24,8 +24,10 @@ def build_mcp_tools_spec(
     local_model: str = "Qwen4-35B-A3B",
     local_label: str = "Qwen 4",
     local_id: str = "qwen4",
+    local_provider: str = "opencode",
 ) -> list[dict[str, Any]]:
     """Build session MCP tool specs with local-GPU descriptions derived from active Settings."""
+    provider_label = "DeepSeek Harness ACP" if local_provider == "dsh" else "OpenCode ACP"
     return [
     {
         "name": "board_read_state",
@@ -108,7 +110,7 @@ def build_mcp_tools_spec(
         "name": "board_invoke_subagent",
         "description": (
             "Invoke or spawn a peer subagent inside this isolated session and delegate a task to it. "
-            f"Use provider='opencode' to call the local dual-RTX-3090 {local_model} coding agent "
+            f"Use provider='{local_provider}' to call the local dual-RTX-3090 {local_model} coding agent "
             "(zero API cost, 1M context), 'agy' for Antigravity, or 'codex' for Codex. "
             "If agent_id already exists in this session, reuses and steers it. "
             "When wait=true (default), blocks until the subagent completes its turn and returns its response."
@@ -122,9 +124,9 @@ def build_mcp_tools_spec(
                 },
                 "provider": {
                     "type": "string",
-                    "enum": ["opencode", "agy", "codex", "dsh"],
-                    "default": "opencode",
-                    "description": f"Subagent provider ('opencode' = local {local_label} via OpenCode ACP)",
+                    "enum": ["dsh", "opencode", "agy", "codex"],
+                    "default": local_provider,
+                    "description": f"Subagent provider ('{local_provider}' = local {local_label} via {provider_label})",
                 },
                 "agent_id": {
                     "type": "string",
@@ -153,8 +155,8 @@ def build_mcp_tools_spec(
                 "timeout_sec": {
                     "type": "integer",
                     "minimum": 5,
-                    "maximum": 600,
-                    "default": 180,
+                    "maximum": 1200,
+                    "default": 600 if local_provider == "dsh" else 180,
                 },
             },
             "required": ["prompt"],
@@ -409,6 +411,7 @@ class ScopedBlackboardMCP:
                     local_model=self.settings.local_agent_model,
                     local_label=self.settings.local_agent_label,
                     local_id=self.settings.local_agent_id,
+                    local_provider=self.settings.effective_local_provider,
                 )
                 if self.settings is not None
                 else MCP_TOOLS_SPEC
@@ -541,13 +544,15 @@ class ScopedBlackboardMCP:
             if self.on_invoke_subagent is None:
                 raise RuntimeError("Subagent delegation is not enabled on this server")
             caller = str(args.get("caller") or "agent")
-            provider = str(args.get("provider") or "opencode")
+            default_local = self.settings.effective_local_provider if self.settings else "opencode"
+            provider = str(args.get("provider") or default_local)
             prompt = str(args["prompt"])
             agent_id = str(args["agent_id"]) if args.get("agent_id") else None
             role = str(args.get("role") or "subagent")
             worktree_mode = str(args.get("worktree_mode") or "session_main")
             wait = bool(args.get("wait", True))
-            timeout_sec = float(args.get("timeout_sec", 180))
+            default_timeout = 600 if provider == "dsh" else 180
+            timeout_sec = float(args.get("timeout_sec", default_timeout))
 
             notice = await self.store.add_blackboard_item(
                 BlackboardItem(
@@ -590,7 +595,8 @@ class ScopedBlackboardMCP:
             text = str(args["text"])
             hard_interrupt = bool(args.get("hard_interrupt", False))
             wait = bool(args.get("wait", False))
-            timeout_sec = float(args.get("timeout_sec", 180))
+            default_timeout = 600 if provider == "dsh" else 180
+            timeout_sec = float(args.get("timeout_sec", default_timeout))
             notice = await self.store.add_blackboard_item(
                 BlackboardItem(
                     session_id=session_id,

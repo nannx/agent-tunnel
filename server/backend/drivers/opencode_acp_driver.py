@@ -29,6 +29,7 @@ class OpenCodeAcpDriver(AcpDriver):
         # Model source: explicit arg (registry passes AgentSpec.model or
         # Settings.llama_model_name) > Settings > last-resort Qwen4 default.
         self.model = model or (settings.local_agent_model if settings else "Qwen4-35B-A3B")
+        self.llm_backend = (settings.llm_backend if settings else "llama") or "llama"
         super().__init__(
             command=[opencode_bin, "acp", "--log-level", "warn"],
             extra_args=extra_args,
@@ -59,7 +60,7 @@ class OpenCodeAcpDriver(AcpDriver):
             "provider": {
                 "local-llama": {
                     "npm": "@ai-sdk/openai-compatible",
-                    "name": "Local llama.cpp",
+                    "name": "Local Strata" if self.llm_backend.strip().lower() == "strata" else "Local llama.cpp",
                     "options": {
                         "baseURL": self.llama_server_url,
                         "apiKey": self.llama_api_key,

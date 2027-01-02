@@ -452,12 +452,18 @@ def parse_local_gpu_quota_payloads(
     slots: list[dict[str, Any]] | None,
     opencode_stats: dict[str, Any] | None,
     gpu_snapshot: dict[str, Any] | None = None,
+    backend: str = "llama",
+    provider: str = "opencode",
     now: float | None = None,
 ) -> ProviderQuotaCard:
-    """Build Local GPU (`llama.cpp` + `opencode`) provider card."""
+    """Build Local GPU (`strata` / `llama.cpp` + `dsh` / `opencode`) provider card."""
     fetched_at = time.time() if now is None else now
     props_dict = props if isinstance(props, dict) else {}
     slots_list = slots if isinstance(slots, list) else []
+    is_strata = (backend or "").strip().lower() == "strata"
+    card_provider = (provider or "opencode").strip().lower() or "opencode"
+    backend_label = "Strata" if is_strata else "llama.cpp"
+    offline_error = "Local strata server offline" if is_strata else "Local llama-server offline"
 
     model_name = str(props_dict.get("model_alias") or configured_model or "Local LLM").strip()
     gen_settings = props_dict.get("default_generation_settings")
@@ -496,24 +502,27 @@ def parse_local_gpu_quota_payloads(
     ctx_short = _format_ctx_short(n_ctx)
     if not llama_online:
         return ProviderQuotaCard(
-            provider="opencode",
+            provider=card_provider,
             display_name="Local GPU",
             status="offline",
             unlimited=True,
-            plan="llama.cpp",
+            plan=backend_label,
             subtitle=f"{model_name}" + (f" · {ctx_short}" if ctx_short else ""),
             context_limit=n_ctx,
             active_slots=0,
             total_slots=total_slots,
             token_usage=token_usage,
-            error="Local llama-server offline",
+            error=offline_error,
             fetched_at=fetched_at,
         )
 
     slot_desc_parts: list[str] = []
     if ctx_short:
         slot_desc_parts.append(ctx_short)
-    if total_slots:
+    is_strata_standby = is_strata and props_dict.get("strata_loaded") is False
+    if is_strata_standby:
+        slot_desc_parts.append("Standby (auto-loads on use)")
+    elif total_slots:
         if active_slots > 0:
             q_note = f" (+{sched_queued} queued)" if sched_queued else ""
             slot_desc_parts.append(f"{active_slots}/{total_slots} slots busy{q_note}")
@@ -527,7 +536,11 @@ def parse_local_gpu_quota_payloads(
         remaining_percent=100.0,
         used_percent=0.0,
         unlimited=True,
-        description=" · ".join(slot_desc_parts) or "Local GPU ready",
+        description=(
+            "Standby · auto-loads on next local turn"
+            if is_strata_standby
+            else (" · ".join(slot_desc_parts) or "Local GPU ready")
+        ),
     )
     group = ProviderQuotaGroup(
         id="local_gpu_model",
@@ -536,12 +549,12 @@ def parse_local_gpu_quota_payloads(
         buckets=[bucket],
     )
     return ProviderQuotaCard(
-        provider="opencode",
+        provider=card_provider,
         display_name="Local GPU",
         status="ok",
         unlimited=True,
-        plan="Unlimited",
-        subtitle=" · ".join(slot_desc_parts) or "Local llama.cpp",
+        plan="Standby" if is_strata_standby else "Unlimited",
+        subtitle=" · ".join(slot_desc_parts) or f"Local {backend_label}",
         context_limit=n_ctx,
         active_slots=active_slots,
         total_slots=total_slots,
@@ -571,6 +584,7 @@ class ProviderQuotaService:
         self._cache: ProviderQuotasSnapshot | None = None
         self._cache_expires_at: float = 0.0
         self._refresh_lock = asyncio.Lock()
+        self._dsh_file_cache: dict[str, tuple[int, int, dict[str, int]]] = {}
 
     async def close(self) -> None:
         if not self._external_client:
@@ -816,10 +830,21 @@ class ProviderQuotaService:
             else None
         )
         online = False
+        health_service: str | None = None
+        health_loaded: bool | None = None
         try:
             health_resp = await self._http_client.get(f"{base}/health", headers=headers)
             if health_resp.status_code == 200:
                 online = True
+                try:
+                    h_body = health_resp.json()
+                    if isinstance(h_body, dict):
+                        if isinstance(h_body.get("service"), str):
+                            health_service = h_body["service"].strip().lower() or None
+                        if isinstance(h_body.get("loaded"), bool):
+                            health_loaded = h_body["loaded"]
+                except Exception:
+                    pass
         except httpx.HTTPError:
             online = False
 
@@ -853,6 +878,12 @@ class ProviderQuotaService:
                     slots = parsed_slots
         except Exception:
             pass
+        if health_service or health_loaded is not None:
+            props = dict(props or {})
+            if health_service:
+                props.setdefault("service", health_service)
+            if health_loaded is not None:
+                props["strata_loaded"] = health_loaded
         return True, props, slots
 
     async def _probe_opencode_stats(self) -> dict[str, Any] | None:
@@ -898,10 +929,130 @@ class ProviderQuotaService:
         except Exception:
             return None
 
+    @staticmethod
+    def _decompress_dsh_session_text(path: Path) -> str | None:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        if path.suffix != ".zstd":
+            return raw.decode("utf-8", errors="replace")
+        try:
+            from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+
+            return _stdlib_zstd.decompress(raw).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        try:
+            import zstandard as _zstd  # type: ignore[import-not-found]
+
+            return _zstd.ZstdDecompressor().decompress(raw).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        try:
+            import subprocess
+
+            proc = subprocess.run(
+                ["zstd", "-dc", str(path)],
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return None
+
+    def _scan_dsh_stats_sync(self) -> dict[str, Any] | None:
+        sessions_root = self.settings.effective_data_dir / "dsh" / "home" / "sessions"
+        if not sessions_root.is_dir():
+            return None
+
+        session_files: list[Path] = []
+        for pattern in ("*/*/session*.jsonl.zstd", "*/*/session*.jsonl"):
+            session_files.extend(sessions_root.glob(pattern))
+        if not session_files:
+            return None
+
+        total_input = 0
+        total_output = 0
+        total_cache_read = 0
+        counted_sessions = 0
+        seen_keys: set[str] = set()
+
+        for path in session_files:
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            key = str(path)
+            seen_keys.add(key)
+            cached = self._dsh_file_cache.get(key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                file_stats = cached[2]
+            else:
+                text = self._decompress_dsh_session_text(path)
+                if text is None:
+                    continue
+                f_in = 0
+                f_out = 0
+                f_cache = 0
+                f_msgs = 0
+                for line in text.splitlines():
+                    if '"assistant/message"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("type") != "assistant/message":
+                        continue
+                    data = obj.get("data")
+                    if not isinstance(data, dict):
+                        continue
+                    f_msgs += 1
+                    usage = data.get("usage")
+                    if isinstance(usage, dict):
+                        f_in += int(usage.get("inputTokens") or 0)
+                        f_out += int(usage.get("outputTokens") or 0)
+                        f_cache += int(usage.get("cacheReadTokens") or 0)
+                file_stats = {
+                    "input": f_in,
+                    "output": f_out,
+                    "cache_read": f_cache,
+                    "msgs": f_msgs,
+                }
+                self._dsh_file_cache[key] = (st.st_mtime_ns, st.st_size, file_stats)
+
+            if file_stats["msgs"] > 0:
+                counted_sessions += 1
+                total_input += file_stats["input"]
+                total_output += file_stats["output"]
+                total_cache_read += file_stats["cache_read"]
+
+        for stale in list(self._dsh_file_cache.keys()):
+            if stale not in seen_keys:
+                self._dsh_file_cache.pop(stale, None)
+
+        return {
+            "sessions": counted_sessions,
+            "tokens": {
+                "input": total_input,
+                "output": total_output,
+                "reasoning": 0,
+                "cache": {"read": total_cache_read},
+            },
+        }
+
+    async def _probe_dsh_stats(self) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._scan_dsh_stats_sync)
+
     async def _probe_local_gpu(self) -> ProviderQuotaCard:
+        local_provider = self.settings.effective_local_provider
         if not self.settings.llm_configured:
             return ProviderQuotaCard(
-                provider="opencode",
+                provider=local_provider,
                 display_name="External LLM",
                 status="unavailable",
                 unlimited=True,
@@ -909,17 +1060,29 @@ class ProviderQuotaService:
                 subtitle="Not configured",
                 error="Set [llm].base_url in agent-tunnel.toml to attach an external LLM",
             )
-        (online, props, slots), opencode_stats = await asyncio.gather(
+        stats_coro = (
+            self._probe_dsh_stats()
+            if local_provider == "dsh"
+            else self._probe_opencode_stats()
+        )
+        (online, props, slots), local_stats = await asyncio.gather(
             self._probe_llama_http(),
-            self._probe_opencode_stats(),
+            stats_coro,
         )
         gpu_snap = self.gpu_scheduler.snapshot() if self.gpu_scheduler is not None else None
+        detected_backend = (
+            str(props.get("service") or "").strip().lower()
+            if isinstance(props, dict) and props.get("service")
+            else self.settings.llm_backend
+        )
         return parse_local_gpu_quota_payloads(
             configured_model=self.settings.llama_model_name,
             configured_context_limit=self.settings.llama_context_limit,
             llama_online=online,
             props=props,
             slots=slots,
-            opencode_stats=opencode_stats,
+            opencode_stats=local_stats,
             gpu_snapshot=gpu_snap,
+            backend=detected_backend or "llama",
+            provider=local_provider,
         )

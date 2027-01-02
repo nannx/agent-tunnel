@@ -27,7 +27,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 logger = logging.getLogger(__name__)
 
-LOCAL_GPU_PROVIDERS = frozenset({"opencode"})
+LOCAL_GPU_PROVIDERS = frozenset({"opencode", "dsh"})
 
 
 def is_local_gpu_provider(provider: str) -> bool:

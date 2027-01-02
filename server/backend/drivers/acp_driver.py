@@ -15,6 +15,7 @@ from collections import deque
 import logging
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 from backend.drivers.base import DriverEvent, evaluate_worktree_policy
@@ -57,6 +58,7 @@ class AcpDriver(JsonRpcStdioDriver):
         strip_proxies: bool = False,
         activity_label: str = "Running agent turn",
         idle_flush_seconds: float = 2.5,
+        initial_config_options: dict[str, str] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -67,6 +69,7 @@ class AcpDriver(JsonRpcStdioDriver):
         self.strip_proxies = strip_proxies
         self._default_activity_label = activity_label
         self._idle_flush_seconds = float(idle_flush_seconds)
+        self.initial_config_options = dict(initial_config_options or {})
         self._idle_flush_task: asyncio.Task[None] | None = None
         self._steer_lock = asyncio.Lock()
         self._pending_permissions: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
@@ -79,6 +82,10 @@ class AcpDriver(JsonRpcStdioDriver):
         self._suppressed_turn_gen: int | None = None
         self._prompt_task: asyncio.Task[None] | None = None
         self._message_buf: list[str] = []
+        self._thought_buf: list[str] = []
+        self._last_thought_emit: float = 0.0
+        self._thought_emit_interval: float = 1.5
+        self.last_context_usage: dict[str, int] | None = None
         self.server_info: dict[str, Any] = {}
 
     def _build_cmd(self) -> list[str]:
@@ -133,6 +140,27 @@ class AcpDriver(JsonRpcStdioDriver):
                 },
             )
             self.native_thread_id = str(sess_res.get("sessionId") or "")
+            for cfg_id, cfg_val in self.initial_config_options.items():
+                if not self.native_thread_id or not cfg_val:
+                    continue
+                try:
+                    await self._rpc_call(
+                        "session/set_config_option",
+                        {
+                            "sessionId": self.native_thread_id,
+                            "configId": cfg_id,
+                            "value": cfg_val,
+                        },
+                        timeout=15.0,
+                    )
+                except Exception as cfg_exc:
+                    logger.warning(
+                        "%s failed to apply initial config option %s=%s: %s",
+                        self._driver_label,
+                        cfg_id,
+                        cfg_val,
+                        cfg_exc,
+                    )
         except Exception as exc:
             await self.stop()
             formatted = self._format_start_error(exc)
@@ -221,6 +249,8 @@ class AcpDriver(JsonRpcStdioDriver):
         self._active_turn_gen += 1
         my_gen = self._active_turn_gen
         self._active_turn_done.clear()
+        self._thought_buf.clear()
+        self._last_thought_emit = 0.0
         await self.flush_message_buffer()
         try:
             res = await self._rpc_call(
@@ -383,7 +413,17 @@ class AcpDriver(JsonRpcStdioDriver):
             is_trusted_board_mcp = (
                 raw_input.get("ServerName") == "session_board"
                 and str(raw_input.get("ToolName") or "") in TRUSTED_SESSION_BOARD_TOOLS
-            ) or any(title == f"session_board_{t}" for t in TRUSTED_SESSION_BOARD_TOOLS)
+            ) or any(
+                title
+                in (
+                    f"session_board_{t}",
+                    f"session_board__{t}",
+                    f"mcp__session_board__{t}",
+                    f"session_board:{t}",
+                    f"session_board/{t}",
+                )
+                for t in TRUSTED_SESSION_BOARD_TOOLS
+            )
             if is_trusted_board_mcp:
                 outcome = self._map_acp_permission_outcome("acceptForSession", options)
                 await self._write_json({"jsonrpc": "2.0", "id": raw_id, "result": {"outcome": outcome}})
@@ -433,7 +473,33 @@ class AcpDriver(JsonRpcStdioDriver):
         if method == "session/update":
             upd = params.get("update") or {}
             utype = str(upd.get("sessionUpdate") or "")
-            if utype == "agent_message_chunk":
+            if utype == "agent_thought_chunk":
+                content = upd.get("content") or {}
+                delta = str(content.get("text") or "")
+                if delta:
+                    self._thought_buf.append(delta)
+                    # Keep a bounded rolling tail so long reasoning traces never grow memory
+                    if len(self._thought_buf) > 32:
+                        tail_joined = "".join(self._thought_buf)[-240:]
+                        self._thought_buf = [tail_joined]
+                now = time.monotonic()
+                if self._last_thought_emit == 0.0 or (now - self._last_thought_emit) >= self._thought_emit_interval:
+                    self._last_thought_emit = now
+                    compact = " ".join("".join(self._thought_buf).split())
+                    if len(compact) > 96:
+                        compact = "…" + compact[-95:].lstrip()
+                    activity = f"Thinking: {compact}" if compact else "Thinking…"
+                    await self.on_event(
+                        DriverEvent(
+                            kind="state_change",
+                            session_id=self.session_id,
+                            agent_id=self.agent_id,
+                            payload={"state": "RUNNING", "activity": activity},
+                        )
+                    )
+            elif utype == "agent_message_chunk":
+                self._thought_buf.clear()
+                self._last_thought_emit = 0.0
                 content = upd.get("content") or {}
                 delta = str(content.get("text") or "")
                 if delta:
@@ -444,6 +510,8 @@ class AcpDriver(JsonRpcStdioDriver):
                     self._schedule_idle_flush()
             elif utype in ("tool_call", "tool_call_update"):
                 if utype == "tool_call":
+                    self._thought_buf.clear()
+                    self._last_thought_emit = 0.0
                     await self.flush_message_buffer()
                 await self.on_event(
                     DriverEvent(
@@ -453,3 +521,8 @@ class AcpDriver(JsonRpcStdioDriver):
                         {"name": upd.get("title") or upd.get("kind") or "tool", "update": upd},
                     )
                 )
+            elif utype == "usage_update":
+                used = upd.get("used")
+                size = upd.get("size")
+                if isinstance(used, int) and isinstance(size, int) and size > 0:
+                    self.last_context_usage = {"used": used, "size": size}

@@ -137,7 +137,7 @@ function ProviderCard({ card, nowSec }: { card: ProviderQuotaCard; nowSec: numbe
     }
     if (typeof usage.lifetime_tokens === 'number' && usage.lifetime_tokens > 0) {
       footerChips.push(
-        `${formatCompactTokens(usage.lifetime_tokens)} ${card.provider === 'opencode' ? 'local tok' : 'total'}`
+        `${formatCompactTokens(usage.lifetime_tokens)} ${card.provider === 'opencode' || card.provider === 'dsh' ? 'local tok' : 'total'}`
       );
     }
   }

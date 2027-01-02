@@ -408,3 +408,43 @@ async def test_acp_subprocess_unexpected_eof_fails_pending_rpc_immediately(tmp_p
         assert any(e.kind == "error" and "closed stdout unexpectedly" in str(e.payload.get("error")) for e in events)
     finally:
         await drv.stop()
+
+
+def test_create_app_wires_llama_worker_relay_url_into_session_hub(tmp_path: Path):
+    """Proves create_app() wires both relay URL and token into SessionHub so workers use /internal/llama-worker/v1."""
+    cfg = Settings(
+        _env_file=None,
+        home_dir=tmp_path / "state",
+        bind_host="0.0.0.0",
+        bind_port=9443,
+        llama_server_url="http://127.0.0.1:8090/v1",
+        llama_api_key="upstream-secret",
+        llama_model_name="DeepSeek-V4.1-Flash-1214",
+        local_agent_provider="dsh",
+        llama_worker_use_relay=True,
+        require_tailscale_header=False,
+        ntfy_enabled=False,
+    )
+    app = create_app(settings=cfg)
+    hub = app.state.hub
+    relay = app.state.worker_relay
+    assert hub._llama_worker_relay_url == "http://127.0.0.1:9443/internal/llama-worker/v1"
+    assert hub._llama_worker_relay_token == relay.relay_token
+
+    sess = SessionRecord(id="sess_relay", title="relay", mode="scratch", worktree_path=str(tmp_path))
+    agent = AgentRecord(
+        id="deepseek",
+        session_id="sess_relay",
+        provider="dsh",
+        role="local_worker",
+        worktree_path=str(tmp_path),
+    )
+    drv = hub._default_driver_factory(sess, agent, "http://127.0.0.1:9443/mcp/sessions/sess_relay", "mcp_tok")
+    assert drv.llama_server_url == "http://127.0.0.1:9443/internal/llama-worker/v1"
+    assert drv.llama_api_key == relay.relay_token
+
+    # When relay is disabled, workers fall back to direct upstream URL + upstream API key (not relay token)
+    cfg.llama_worker_use_relay = False
+    drv_direct = hub._default_driver_factory(sess, agent, "http://127.0.0.1:9443/mcp/sessions/sess_relay", "mcp_tok")
+    assert drv_direct.llama_server_url == "http://127.0.0.1:8090/v1"
+    assert drv_direct.llama_api_key == "upstream-secret"

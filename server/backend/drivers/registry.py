@@ -11,6 +11,7 @@ from backend.drivers.acp_driver import AcpDriver
 from backend.drivers.agy_acp_driver import AgyAcpDriver
 from backend.drivers.base import AgentDriver, DriverEvent
 from backend.drivers.codex_driver import CodexAppServerDriver
+from backend.drivers.dsh_acp_driver import DshAcpDriver
 from backend.drivers.opencode_acp_driver import OpenCodeAcpDriver
 from backend.models import AgentRecord, CustomAgentSpec, ProviderDescriptor, SessionRecord
 
@@ -45,14 +46,20 @@ class DriverContext:
         return self.settings.visualizations_dir / self.session.id
 
     @property
+    def _using_worker_relay(self) -> bool:
+        return bool(self.settings.llama_worker_use_relay and self.llama_worker_relay_url)
+
+    @property
     def worker_llm_url(self) -> str:
-        if self.settings.llama_worker_use_relay and self.llama_worker_relay_url:
+        if self._using_worker_relay and self.llama_worker_relay_url:
             return self.llama_worker_relay_url
         return self.settings.llama_server_url or ""
 
     @property
     def worker_llm_api_key(self) -> str:
-        return self.llama_worker_relay_token or self.settings.llama_api_key or "external-llm-key"
+        if self._using_worker_relay and self.llama_worker_relay_token:
+            return self.llama_worker_relay_token
+        return self.settings.llama_api_key or "external-llm-key"
 
 
 @dataclass
@@ -114,7 +121,7 @@ class DriverRegistry:
                 accent=spec.accent,
                 builtin=spec.builtin,
             )
-            if spec.id == "opencode":
+            if spec.id == self.settings.effective_local_provider:
                 # Single source of truth: Settings.llama_model_name (set by
                 # [llm].model / `agent-tunnel llm use`). Frontend add-agent
                 # labels + preset labels read these, never hard-code qwen4/glimmer.
@@ -151,6 +158,28 @@ class DriverRegistry:
                 factory=lambda ctx: CodexAppServerDriver(
                     codex_bin=ctx.settings.codex_bin,
                     model=ctx.agent.model,
+                    **ctx.common_kwargs,
+                ),
+            )
+        )
+        self.register(
+            DriverSpec(
+                id="dsh",
+                display_name="DeepSeek Harness",
+                description="DeepSeek Harness (dsh) ACP coding agent",
+                local_gpu=True,
+                requires_llm=True,
+                accent="indigo",
+                factory=lambda ctx: DshAcpDriver(
+                    dsh_bin=ctx.settings.dsh_bin,
+                    state_dir=ctx.settings.effective_data_dir,
+                    llama_server_url=ctx.worker_llm_url,
+                    llama_api_key=ctx.worker_llm_api_key,
+                    model=ctx.agent.model or ctx.settings.llama_model_name,
+                    reasoning_effort=ctx.agent.effort or ctx.settings.llama_worker_reasoning_effort,
+                    settings=ctx.settings,
+                    context_limit=ctx.settings.llama_context_limit,
+                    extra_allowed_roots=[ctx.session_viz_dir],
                     **ctx.common_kwargs,
                 ),
             )

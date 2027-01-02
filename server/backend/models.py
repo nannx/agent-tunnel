@@ -107,6 +107,8 @@ class VramPreserveStatus(BaseModel):
     vram_used_gib: float | None = None
     mem_available_gib: float | None = None
     ram_safe_for_warm_suspend: bool | None = None
+    strata_unload_on_sleep: bool = False
+    strata_loaded: bool | None = None
 
 
 class PowerStatusSnapshot(BaseModel):

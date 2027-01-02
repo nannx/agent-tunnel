@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { ProviderDescriptor } from '../types';
-import { defaultAgentOption, localAgentMeta } from './providerMeta';
+import { defaultAgentOption, localAgentMeta, localProviderLabel } from './providerMeta';
+
+const dsh = (over: Partial<ProviderDescriptor> = {}): ProviderDescriptor => ({
+  id: 'dsh',
+  display_name: 'DeepSeek Harness',
+  local_gpu: true,
+  requires_llm: true,
+  available: true,
+  ...over,
+});
 
 const opencode = (over: Partial<ProviderDescriptor> = {}): ProviderDescriptor => ({
   id: 'opencode',
@@ -40,5 +49,30 @@ describe('localAgentMeta', () => {
 
   it('defaults when no providers are loaded yet', () => {
     expect(localAgentMeta(undefined)).toEqual({ id: 'local', label: 'Local', model: '' });
+  });
+
+  it('prefers dsh when dsh advertises the active local default_agent_id', () => {
+    const providers = [
+      dsh({ default_agent_id: 'deepseek', default_agent_label: 'DeepSeek', default_model: 'DeepSeek-V4.1-Flash-1214' }),
+      opencode(),
+    ];
+    expect(localAgentMeta(providers)).toEqual({
+      id: 'deepseek',
+      label: 'DeepSeek',
+      model: 'DeepSeek-V4.1-Flash-1214',
+    });
+    expect(localProviderLabel(providers)).toBe('DeepSeek Harness');
+    expect(defaultAgentOption(providers[0])).toMatchObject({
+      provider: 'dsh',
+      baseId: 'deepseek',
+      label: '+ deepseek',
+      role: 'local_worker',
+    });
+    expect(defaultAgentOption(providers[1])).toMatchObject({
+      provider: 'opencode',
+      baseId: 'opencode',
+      label: '+ opencode',
+      role: 'local_worker',
+    });
   });
 });

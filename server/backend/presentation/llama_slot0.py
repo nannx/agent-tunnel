@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any, TypeVar
 
 import httpx
@@ -47,10 +48,46 @@ class LlamaSlot0Client:
             trust_env=False,
         )
         self._slot_sem = asyncio.Semaphore(1)  # Serialize pinned Slot 0 access cleanly
+        self._strata_loaded_cache: tuple[float, bool] | None = None
 
     async def close(self) -> None:
         if not self._external_client:
             await self._client.aclose()
+
+    def _strata_health_url(self) -> str | None:
+        raw = (self.settings.llama_server_url or "").strip().rstrip("/")
+        if not raw:
+            return None
+        if raw.endswith("/v1"):
+            raw = raw[:-3].rstrip("/")
+        return f"{raw}/health"
+
+    async def _is_strata_standby(self) -> bool:
+        """Return True when Strata is online in standby (loaded=False), avoiding accidental 70s reloads."""
+        if (self.settings.llm_backend or "").strip().lower() != "strata":
+            return False
+        now = time.monotonic()
+        if self._strata_loaded_cache is not None and (now - self._strata_loaded_cache[0]) < 5.0:
+            return not self._strata_loaded_cache[1]
+        health_url = self._strata_health_url()
+        if not health_url:
+            return False
+        headers = (
+            {"Authorization": f"Bearer {self.settings.llama_api_key}"}
+            if self.settings.llama_api_key
+            else None
+        )
+        try:
+            resp = await self._client.get(health_url, headers=headers, timeout=2.0)
+            if resp.status_code == 200:
+                body = resp.json()
+                if isinstance(body, dict) and isinstance(body.get("loaded"), bool):
+                    loaded = body["loaded"]
+                    self._strata_loaded_cache = (now, loaded)
+                    return not loaded
+        except Exception:
+            pass
+        return False
 
     async def complete_structured(
         self,
@@ -62,25 +99,42 @@ class LlamaSlot0Client:
         """Invoke external OpenAI-compatible endpoint (or pinned llama.cpp Slot 0) with zero tools."""
         if not self.settings.llama_slot0_enabled or not self.settings.llm_configured:
             return None
+        if await self._is_strata_standby():
+            logger.debug("Skipping Slot 0 request while Strata is in standby (loaded=False)")
+            return None
+
+        schema_json = schema_cls.model_json_schema()
+        is_strata = (self.settings.llm_backend or "").strip().lower() == "strata"
+        system_prompt = SLOT0_SYSTEM_PROMPT
+        if is_strata:
+            system_prompt = (
+                f"{SLOT0_SYSTEM_PROMPT}\n"
+                "Respond ONLY with a single raw JSON object (no markdown code fences, no extra text) "
+                f"matching this exact JSON Schema:\n{json.dumps(schema_json, separators=(',', ':'))}"
+            )
 
         payload: dict[str, Any] = {
             "model": self.settings.llama_model_name,
             "temperature": 0.2,
             "max_tokens": max_tokens,
             "tools": [],  # Hard privilege wall: presentation calls can NEVER execute tools
-            "response_format": {
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt[:24000]},
+            ],
+        }
+        if not is_strata:
+            # llama.cpp enforces strict GBNF token masking via response_format; Strata's
+            # dsv41 engine runs unconstrained and returns HTTP 502 on any post-turn fence/mismatch,
+            # so Strata uses schema-in-prompt + strict local Pydantic validation instead.
+            payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": schema_cls.__name__,
                     "strict": True,
-                    "schema": schema_cls.model_json_schema(),
+                    "schema": schema_json,
                 },
-            },
-            "messages": [
-                {"role": "system", "content": SLOT0_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt[:24000]},
-            ],
-        }
+            }
         if self.settings.llama_slot_isolation:
             payload["id_slot"] = 0
             payload["cache_prompt"] = True
@@ -89,6 +143,10 @@ class LlamaSlot0Client:
             if effort == "medium":
                 effort = "high"
             payload["reasoning_effort"] = effort
+        elif is_strata:
+            effort = (self.settings.llama_slot0_reasoning_effort or "low").strip().lower()
+            if effort:
+                payload["reasoning_effort"] = effort
 
         assert self.settings.llama_server_url is not None
         url = f"{self.settings.llama_server_url.rstrip('/')}/chat/completions"
@@ -102,11 +160,32 @@ class LlamaSlot0Client:
                 resp.raise_for_status()
                 body = resp.json()
                 content = body["choices"][0]["message"]["content"]
-                parsed = json.loads(content) if isinstance(content, str) else content
+                parsed = self._parse_json_content(content)
                 return schema_cls.model_validate(parsed)
             except Exception as exc:
                 logger.warning("External LLM endpoint unavailable (%s); keeping deterministic Pass 1 UI", exc)
                 return None
+
+    @staticmethod
+    def _parse_json_content(content: Any) -> Any:
+        if not isinstance(content, str):
+            return content
+        cleaned = content.strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            cleaned = "\n".join(lines).strip()
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start != -1 and end > start:
+                return json.loads(cleaned[start : end + 1])
+            raise
 
     async def annotate_gate(self, gate: ApprovalGateRecord) -> Slot0GateRiskSchema | None:
         prompt = (
