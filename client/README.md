@@ -3,7 +3,10 @@
 Self-contained React + TypeScript + Vite + Tailwind mobile-first PWA featuring real-time WebSocket `Chat`, Git-versioned `Visualize` pane, direct-to-Storage multimodal uploads, inline PDF/media previews, offline Service Worker shell caching (`public/sw.js`, bypassing dynamic `/api/`, `/viz`, and `/media/` streams), and seamless 24/7 `gateway/` staging.
 
 ## Key UI Features
-- **Live `Chat` + `Visualize` Workspace:** Real-time streaming with optimistic `Queued` staged prompts while the desktop sleeps, approval gate actions, scroll-position preservation with a floating jump-to-bottom control, and versioned HTML visualizations with native Light/Dark theme sync.
+
+![Full Lifecycle of a Message](../docs/message-lifecycle.png)
+
+- **Live `Chat` + `Visualize` Workspace:** Real-time streaming with optimistic `Queued` staged prompts while the desktop sleeps, click-to-expand smart `ToolGroupCard` & `LiveThinkingCard`, approval gate actions, scroll-position preservation with a floating jump-to-bottom control, and versioned HTML visualizations with native Light/Dark theme sync.
 - **Multimodal Media & Inline PDF Viewer (`MediaCards.tsx`, `mediaUpload.ts`):** Attach images, videos, audio, PDFs, and files via picker, drag-and-drop, or clipboard paste. Uploads stream directly to `storage/` using HMAC presigned URLs (single PUT or resumable chunked parts) with progress bars; renders inline WebP/Page-1 PDF thumbnails, full-screen PDF/image lightbox, and HTTP 206 video/audio playback.
 - **Schedule Management (`ScheduleModal.tsx`):** Create and manage recurring 5-field cron schedules (`Daily`, `Weekdays`, `Hourly`, custom cron) or one-shot wakeups, inspect fire history, run now, or cancel from Home, Workspace, or Chat.
 - **Stackable `+1hr` Keep-Awake (`WorkerStatusControls.tsx`):** Compact header pill (`+1hr` → `⏱ 2h · +1hr | ✕`) that cumulatively extends desktop keep-awake holds up to 24h with live countdown and 1-tap release.

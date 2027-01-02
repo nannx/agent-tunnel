@@ -4,6 +4,8 @@ Self-contained headless Linux orchestrator (`127.0.0.1:8443`, zero inbound expos
 
 ## 1. Wiring Local LLMs: Harness × Backend × Model
 
+![Modular Agent and Local LLM Stack](../docs/llm-stack.png)
+
 `server/` is completely orthogonal to any specific LLM — run cloud-only (`[llm].enabled = false`), point `[llm].base_url` at any external OpenAI-compatible host (vLLM, Ollama, remote GPU box), or wire a local 3-layer stack in `agent-tunnel.toml`:
 
 | Layer | Options | Configuration |
@@ -20,6 +22,9 @@ Self-contained headless Linux orchestrator (`127.0.0.1:8443`, zero inbound expos
 - **Outbound:** Exposes MCP `board_publish_media(source_path, caption)` and `$AGENT_TUNNEL_OUTPUT_DIR`, generates previews, uploads to `storage/` over LAN, emits `/s/{sid}/media/{mid}` links, and rewrites desktop `file:///` links so remote mobile clients never see broken local paths.
 
 ## 3. Activity-Aware Power, Sleep/Wake & Cron Schedules
+
+![Sleep-to-Wake Message Delivery](../docs/sleep-message-flow.png)
+
 - **Automatic sleep inhibition:** Holds `systemd-inhibit` whenever any agent is `RUNNING`/`QUEUED`, an approval gate is fresh, external OS inhibitors exist, `+1hr` Keep-Awake is active (stackable up to 24h via `POST /api/v1/power/keep-awake`), or the local KDE desktop is unlocked (`check_local_activity = true`).
 - **Pre-sleep & wake:** Arms hardware RTC wakealarm for the next 5-field cron or one-shot wakeup (`backend/scheduler.py`), syncs backup wakeups to `gateway/`, notifies `gateway/` (`worker_sleeping`), and runs Strata `/unload` (`agent-tunnel-strata-presleep.service`, `strata_unload_on_sleep = true`) or RAM-tmpfs VRAM preserve (`/run/nvidia-vram`) for `llama.cpp`.
 

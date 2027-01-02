@@ -8,6 +8,11 @@ Supports **two interchangeable runtimes** behind a 1-flag switch (`[gateway].run
 - **Python (`gateway/*.py`, fallback):** FastAPI/Uvicorn reference implementation installed into `.venv` when `runtime = "python"`.
 
 ## Control Plane Responsibilities
+
+![Outbound WorkerTunnel and Sleep-Aware Request Routing](../docs/worker-tunnel.png)
+
+![Worker Lifecycle FSM and Watchdog](../docs/worker-lifecycle.png)
+
 - **Single-Origin 24/7 Frontend + API + WebSocket:** Serves `client/dist/` alongside `/api/v1/*`, `WS /api/v1/stream`, `/s/{id}/viz/*`, `/s/{id}/media/*`, `/preview/{id}/*`, optional self-hosted `ntfy`, and `/wake`.
 - **Lazy-Wake Read Mirror (`wake_on_app_open = false`):** Serves fleet status, chat history, approval gates, power status, and cached `Visualize` pages in milliseconds from SQLite WAL + `viz_cache/` **without waking the desktop**.
 - **Durable FIFO Command Outbox & WoL:** Stages mutations (`create_session` with gateway-minted `sess_<hex>`, `steer`, `resolve_gate`, `yolo`, `schedules`, etc.) with `X-Idempotency-Key`, echoes `Queued` immediately to clients, fires coalesced 102-byte UDP Wake-on-LAN magic packets (ports 9 & 7), and drains strictly FIFO on reconnect.
@@ -15,6 +20,8 @@ Supports **two interchangeable runtimes** behind a 1-flag switch (`[gateway].run
 - **Zero-Byte Media Presign & Hydration:** Mints HMAC-SHA256 upload presigns (`POST /api/v1/sessions/{id}/media/presign`), hydrates signed download URLs on cached reads, and redirects `/s/{sid}/media/{mid}` (`307`) directly to `storage/` — zero media bytes ever traverse the Pi.
 
 ## Raspberry Pi 5 Benchmarks (Rust vs. Python)
+
+![Rust vs. Python Gateway Benchmarks on Raspberry Pi 5](../docs/gateway-benchmarks.png)
 
 Measured apples-to-apples on a **Raspberry Pi 5 (ARM64)** against the live production `gateway.db`:
 

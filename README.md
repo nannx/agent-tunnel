@@ -12,19 +12,7 @@ Run **Antigravity (`agy`)**, **Codex**, local GPU models (**DeepSeek-V4.1-Flash*
 
 `agent-tunnel` splits into **4 self-contained tiers** wired together by a single [`agent-tunnel.toml`](./agent-tunnel.example.toml). Each tier can run on its own machine (or collapse onto fewer hosts when not needed):
 
-```mermaid
-flowchart LR
-    C["1. Client PWA<br/>(client/)<br/>Phone / Desktop Browser"]
-    G["2. Edge Gateway (24/7)<br/>(gateway/ · Rust or Python)<br/>Pi / Always-On LAN Host<br/>SQLite Mirror · Outbox · WoL"]
-    ST["3. Media Storage (24/7, opt.)<br/>(storage/ · Rust ~1.7 MiB)<br/>LAN Host w/ Disk<br/>Presigned Uploads & 206 Stream"]
-    S["4. Desktop Orchestrator<br/>(server/ · 127.0.0.1:8443)<br/>Sleep-on-Idle GPU Workstation<br/>Agents · MCP · Power · Local LLM"]
-
-    C -- "Tailscale HTTPS + WS<br/>(Chat, Viz, Control, Presign)" --> G
-    C -. "Direct Tailscale HTTPS<br/>(HMAC Presigned Media Bytes)" .-> ST
-    S -- "Outbound Tailscale WSS<br/>(/internal/worker/link)" --> G
-    G -. "UDP WoL Magic Packets" .-> S
-    S -- "Fast LAN HTTP<br/>(Fetch Inputs / Push Outputs)" --> ST
-```
+![agent-tunnel 4-Tier Architecture](./docs/architecture.png)
 
 | Tier | Component | Role | Where It Runs |
 | :--- | :--- | :--- | :--- |
@@ -39,31 +27,7 @@ flowchart LR
 
 Whether your GPU desktop is awake or suspended in S3 sleep, using `agent-tunnel` from your phone or browser looks identical:
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant UI as Client PWA (Phone/Web)
-    participant GW as Edge Gateway (24/7 Pi)
-    participant SRV as Desktop Server (127.0.0.1)
-    participant AGT as Agent Harness (agy / codex / dsh / opencode)
-
-    UI->>GW: POST /api/v1/sessions/{id}/steer (X-Idempotency-Key)
-    alt Desktop is awake (WorkerTunnel WSS connected)
-        GW->>SRV: Forward HTTP frame over outbound WSS
-    else Desktop is asleep
-        GW->>GW: Persist in SQLite FIFO outbox & echo "Queued" to UI
-        GW-->>SRV: Send coalesced Wake-on-LAN bursts
-        SRV->>GW: Resume & reconnect outbound WSS (/internal/worker/link)
-        GW->>SRV: Drain outbox strictly FIFO (idempotent)
-    end
-    SRV->>AGT: Acquire GPU lease (if local), inject context/MCP, run turn
-    loop Live progress
-        AGT-->>SRV: Status / thinking / tool steps / text_delta / Visualize HTML
-        SRV-->>GW: Stream frames over WSS
-        GW-->>UI: Mirror to SQLite + viz_cache & push over WS /api/v1/stream
-    end
-    SRV-->>GW: Turn complete / approval gate -> ntfy push notification
-```
+![Full Lifecycle of a Message](./docs/message-lifecycle.png)
 
 1. **You send a prompt (or create a session / approve a gate):** The PWA sends the request to `gateway/` with a client-generated `X-Idempotency-Key`.
 2. **Awake vs. Asleep routing:** If the desktop's outbound `WorkerTunnel` is connected, `gateway/` proxies immediately. If the desktop is asleep, `gateway/` stages the command durably in SQLite, shows a `Queued · waking PC…` bubble right away, sends Wake-on-LAN magic packets, and drains queued commands FIFO once the desktop reconnects.
@@ -80,6 +44,8 @@ The key design principle is separating the **24/7 control plane (`gateway/`)** f
 - **Zero inbound exposure on Desktop:** `server/` binds strictly to `127.0.0.1:8443` and dials **outbound** to `gateway/` over a single authenticated Tailscale WebSocket (`WSS /internal/worker/link`, governed by [`protocol/worker_tunnel.json`](./protocol/worker_tunnel.json)).
 - **Lazy-Wake by default (`wake_on_app_open = false`):** Opening the app to read past chats, inspect `Visualize` pages, or check fleet/power status never wakes your desktop.
 
+![Outbound WorkerTunnel and Sleep-Aware Request Routing](./docs/worker-tunnel.png)
+
 | Request Class | Endpoints | While Desktop Sleeps | Wakes Desktop? |
 | :--- | :--- | :--- | :--- |
 | **Cached Reads** | `GET /api/v1/fleet`, `/sessions/{id}`, `/providers`, `/repos`, `/quotas`, `/power/status`, `/s/{id}/viz/*` | Served in milliseconds from `gateway.db` + `viz_cache/` (with queued chat merged in) | **No** *(unless `wake_on_app_open = true`)* |
@@ -87,7 +53,11 @@ The key design principle is separating the **24/7 control plane (`gateway/`)** f
 | **New Sessions** | `POST /api/v1/sessions` | Mints provisional `sess_<hex>` mirror entry + stages creation so follow-up prompts work immediately | **Yes** (WoL) |
 | **Live-Only Ops** | `POST /sessions/{id}/land`, `/merge-slice`, `/power/keep-awake`, `/preview/{id}/*` | Returns `503` (*"Desktop is waking up — retry shortly"*) | **Yes** (WoL) |
 
-- **Worker Lifecycle FSM (`WorkerLifecycleManager`):** Coalesces concurrent wake triggers across `awake`, `sleeping`, `waking`, and `offline` states, detects silent half-open S3 drops via `8s` pings / `25s` watchdog, and triggers backup scheduled wakeups if the desktop misses an RTC alarm.
+- **Sleep-to-Wake Delivery & Lifecycle FSM (`WorkerLifecycleManager`):** Coalesces concurrent wake triggers across `online`, `sleeping`, `waking`, and `degraded` states, detects silent half-open S3 drops via `8s` pings / `25s` watchdog, and triggers backup scheduled wakeups if the desktop misses an RTC alarm.
+
+![End-to-End Message Flow While Desktop Sleeps](./docs/sleep-message-flow.png)
+
+![Worker Lifecycle FSM and Sleep Watchdog](./docs/worker-lifecycle.png)
 
 ### Desktop `PowerManager` (Activity-Aware S3 Sleep & GPU Hygiene)
 - **Automatic sleep inhibition:** `server/` holds a `systemd-inhibit` lock whenever any agent is `RUNNING`/`QUEUED`, an approval gate is fresh, an external OS inhibitor is active, the user stacks **`+1hr` Keep-Awake** (up to 24h), or the local desktop session is unlocked (`check_local_activity = true`).
@@ -96,14 +66,10 @@ The key design principle is separating the **24/7 control plane (`gateway/`)** f
   - **Strata backend (`strata_unload_on_sleep = true`):** `agent-tunnel-strata-presleep.service` cleanly calls `/unload` before S3 suspend to release hybrid VRAM + RAM expert caches (preventing OOM/swap thrash), reloading lazily on demand after wake.
   - **`llama.cpp` backend:** Optionally preserves VRAM in RAM-backed tmpfs (`/run/nvidia-vram`) for instant-warm resume.
 
-<details>
-<summary>Visual diagrams: WorkerTunnel routing, Sleep message staging, and Lifecycle FSM</summary>
+### Edge Gateway Performance (Rust vs. Python on Raspberry Pi 5)
+Flip between the compiled **Rust** (`5.1 MiB` binary, ~7.5 MiB RAM) and **Python** gateway runtimes with a single config key (`[gateway].runtime = "rust" | "python"`), sharing the same `gateway.db` and `viz_cache/`:
 
-![Outbound WorkerTunnel and Sleep-Aware Request Routing](./docs/worker-tunnel.png)
-![End-to-End Message Flow While Desktop Sleeps](./docs/sleep-message-flow.png)
-![Worker Lifecycle FSM and Sleep Watchdog](./docs/worker-lifecycle.png)
-
-</details>
+![Rust vs. Python Gateway Benchmarks on Raspberry Pi 5](./docs/gateway-benchmarks.png)
 
 ---
 
@@ -111,23 +77,7 @@ The key design principle is separating the **24/7 control plane (`gateway/`)** f
 
 Large images, videos, audio clips, PDFs, and files **never pass through the Raspberry Pi Gateway or the `WorkerTunnel` WebSocket**. Instead, all 4 tiers share a single HMAC-SHA256 presign contract ([`protocol/storage_presign.json`](./protocol/storage_presign.json)):
 
-```mermaid
-flowchart TB
-    subgraph Inbound ["Inbound (Phone/Web → Agent)"]
-        direction LR
-        U1["1. Client requests presign<br/>POST /api/v1/sessions/{id}/media/presign"] --> G1["2. Gateway mints HMAC URL<br/>(zero bytes on Pi)"]
-        G1 --> ST1["3. Client uploads directly to Storage<br/>PUT / chunked parts + SHA-256"]
-        ST1 --> M1["4. Client sends steer with media_id<br/>(stageable even while PC sleeps)"]
-        M1 --> S1["5. Server pulls over LAN, extracts<br/>video storyboards / PDF thumb → Agent"]
-    end
-
-    subgraph Outbound ["Outbound (Agent → Phone/Web)"]
-        direction LR
-        A2["1. Agent calls board_publish_media<br/>(or writes $AGENT_TUNNEL_OUTPUT_DIR)"] --> S2["2. Server builds WebP/poster previews<br/>& pushes object to Storage over LAN"]
-        S2 --> E2["3. Server emits media event with<br/>stable /s/{sid}/media/{mid} URL"]
-        E2 --> G2["4. Gateway redirects (307) & hydrates<br/>HMAC URLs → direct Storage 206 stream"]
-    end
-```
+![4-Tier Multimodal Media Protocol](./docs/media-protocol.png)
 
 - **Inbound (Client → Gateway → Storage → Server):**
   1. Client asks `gateway/` for a presigned upload URL (`POST /api/v1/sessions/{id}/media/presign`).
@@ -148,29 +98,7 @@ flowchart TB
 
 Local GPU setups compose **3 clean layers** configured in `agent-tunnel.toml`:
 
-```mermaid
-flowchart LR
-    subgraph L1 ["1. Agent Harness (ACP / CLI)"]
-        H1["dsh (DeepSeek Harness)<br/>PTC · persistent bash · office ·<br/>optional Playwright & Context7 MCP"]
-        H2["opencode<br/>OpenAI-compat ACP worker"]
-        H3["Cloud / Custom CLIs<br/>agy · codex · [agents.*]"]
-    end
-
-    subgraph L2 ["2. Inference Backend (agent-tunnel-llm.service)"]
-        B1["Strata (backend = 'strata')<br/>Hybrid GPU+RAM+SSD MoE · CPU Vision ·<br/>/v1/status telemetry · pre-sleep unload"]
-        B2["llama.cpp (backend = 'llama')<br/>--parallel 2 · Slot 0/1 isolation ·<br/>speculative drafting · KV q8_0"]
-    end
-
-    subgraph L3 ["3. Model Profiles ([llm.models.*])"]
-        M1["DeepSeek-V4.1-Flash-1214<br/>(1M ctx · Vision · dspark)"]
-        M2["Muse-Glimmer-1.5-30B<br/>(1M ctx · Vision · dflash)"]
-        M3["Qwen4-35B-A3B<br/>(1M ctx)"]
-    end
-
-    H1 --> B1 --> M1
-    H2 --> B2 --> M2
-    H2 --> B2 --> M3
-```
+![Modular Agent and Local LLM Stack](./docs/llm-stack.png)
 
 ### How Wiring Works in `agent-tunnel.toml`
 - **One active profile drives everything:** Set `[llm].model = "<profile>"` (or run `agent-tunnel llm use <profile>`). `server/` automatically derives:

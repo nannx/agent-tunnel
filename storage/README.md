@@ -5,6 +5,9 @@ Lightweight standalone Rust object-storage service (`agent-tunnel-storage`, ~1.7
 Keeps large user uploads and agent-generated media (images, videos, audio clips, PDFs, archives) off the Edge Gateway (`gateway/`) while enabling direct mobile uploads and instant HTTP `206 Range` playback even while the GPU desktop (`server/`) is asleep.
 
 ## Protocol & Features
+
+![4-Tier Multimodal Media Protocol](../docs/media-protocol.png)
+
 - **Canonical HMAC-SHA256 Presign Contract:** Implements [`../protocol/storage_presign.json`](../protocol/storage_presign.json) identically with Rust (`gateway/rust/`) and Python (`gateway/`, `server/`).
 - **Dual-Path Topology:**
   - **Public Tailscale HTTPS (`public_url`):** Mobile/web clients upload directly (single `PUT` or resumable chunked `POST /v1/uploads/{id}/parts/{n}` + `/complete` with SHA-256 verification) and stream downloads via `gateway/` `307` redirects.
