@@ -519,15 +519,32 @@ def parse_local_gpu_quota_payloads(
     slot_desc_parts: list[str] = []
     if ctx_short:
         slot_desc_parts.append(ctx_short)
+
+    strata_status = props_dict.get("strata_status") if isinstance(props_dict.get("strata_status"), dict) else {}
+    vision_obj = strata_status.get("vision") if isinstance(strata_status.get("vision"), dict) else {}
+    modalities_obj = props_dict.get("modalities") if isinstance(props_dict.get("modalities"), dict) else {}
+    vision_ready = bool(
+        (vision_obj.get("enabled") and vision_obj.get("available"))
+        or modalities_obj.get("vision")
+    )
+    if vision_ready:
+        slot_desc_parts.append("Vision")
+
     is_strata_standby = is_strata and props_dict.get("strata_loaded") is False
+    timings = strata_status.get("last_timings") if isinstance(strata_status.get("last_timings"), dict) else {}
+    decode_tps = timings.get("predicted_per_second")
+    if not is_strata_standby and isinstance(decode_tps, (int, float)) and decode_tps > 0:
+        slot_desc_parts.append(f"{float(decode_tps):.1f} tok/s")
+
     if is_strata_standby:
         slot_desc_parts.append("Standby (auto-loads on use)")
     elif total_slots:
+        slot_word = "slot" if total_slots == 1 else "slots"
         if active_slots > 0:
             q_note = f" (+{sched_queued} queued)" if sched_queued else ""
-            slot_desc_parts.append(f"{active_slots}/{total_slots} slots busy{q_note}")
+            slot_desc_parts.append(f"{active_slots}/{total_slots} {slot_word} busy{q_note}")
         else:
-            slot_desc_parts.append(f"{total_slots} slots idle")
+            slot_desc_parts.append(f"{total_slots} {slot_word} idle")
 
     bucket = ProviderQuotaBucket(
         id="local_gpu_unlimited",
@@ -855,10 +872,12 @@ class ProviderQuotaService:
 
         props: dict[str, Any] | None = None
         slots: list[dict[str, Any]] | None = None
+        strata_status: dict[str, Any] | None = None
         try:
-            props_resp, slots_resp = await asyncio.gather(
+            props_resp, slots_resp, status_resp = await asyncio.gather(
                 self._http_client.get(f"{base}/props", headers=headers),
                 self._http_client.get(f"{base}/slots", headers=headers),
+                self._http_client.get(f"{base}/v1/status", headers=headers),
                 return_exceptions=True,
             )
             if isinstance(props_resp, httpx.Response) and props_resp.status_code == 200:
@@ -869,14 +888,22 @@ class ProviderQuotaService:
                 parsed_slots = slots_resp.json()
                 if isinstance(parsed_slots, list):
                     slots = parsed_slots
+            if isinstance(status_resp, httpx.Response) and status_resp.status_code == 200:
+                parsed_status = status_resp.json()
+                if isinstance(parsed_status, dict):
+                    strata_status = parsed_status
         except Exception:
             pass
-        if health_service or health_loaded is not None:
+        if health_service or health_loaded is not None or strata_status is not None:
             props = dict(props or {})
             if health_service:
                 props.setdefault("service", health_service)
             if health_loaded is not None:
                 props["strata_loaded"] = health_loaded
+            if strata_status is not None:
+                props["strata_status"] = strata_status
+                if isinstance(strata_status.get("loaded"), bool):
+                    props.setdefault("strata_loaded", strata_status["loaded"])
         return True, props, slots
 
     async def _probe_opencode_stats(self) -> dict[str, Any] | None:

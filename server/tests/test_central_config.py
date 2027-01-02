@@ -431,8 +431,20 @@ slot_isolation = false
     assert cfg.llama_slot_isolation is False
     assert cfg.local_agent_id == "deepseek"
     assert cfg.local_agent_label == "DeepSeek"
+    assert cfg.local_llm_vision is True
     assert cfg.power_strata_unload_on_sleep is True
     assert cfg.power_strata_reload_on_wake is False
+
+    # Explicit vision = false in agent-tunnel.toml overrides strata_config mmproj auto-detection
+    toml_no_vis = tmp_path / "agent-tunnel-no-vis.toml"
+    toml_no_vis.write_text(
+        toml_path.read_text(encoding="utf-8") + "vision = false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_TUNNEL_CONFIG", str(toml_no_vis))
+    cfg_no_vis = Settings(_env_file=None, home_dir=tmp_path / "state")
+    assert cfg_no_vis.local_llm_vision is False
+    monkeypatch.setenv("AGENT_TUNNEL_CONFIG", str(toml_path))
 
     seen_payloads: list[dict] = []
 
@@ -472,6 +484,124 @@ slot_isolation = false
         assert card.groups[0].name == "DeepSeek-V4.1-Flash-1214"
     finally:
         await mock_http.aclose()
+
+
+def test_central_toml_server_state_dir_and_env_precedence(tmp_path: Path, monkeypatch) -> None:
+    """`[server].state_dir` configures centralized mutable state, with AGENT_TUNNEL_HOME env taking precedence."""
+    from config.loader import load_central_config, resolve_llama_launch_spec, resolve_state_dir
+
+    xdg_state = tmp_path / "xdg-state"
+    (xdg_state / "bin" / "llama").mkdir(parents=True)
+    llama_bin = xdg_state / "bin" / "llama" / "llama-server"
+    llama_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    dsh_bin = xdg_state / "bin" / "dsh"
+    dsh_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    toml_path = tmp_path / "agent-tunnel.toml"
+    toml_path.write_text(
+        f"""
+[server]
+state_dir = "{xdg_state}"
+
+[llm]
+enabled = true
+base_url = "http://127.0.0.1:8090/v1"
+model = "Qwen4-35B-A3B"
+
+[llm.local]
+bin = ".state/bin/llama/llama-server"
+
+[llm.models."Qwen4-35B-A3B"]
+gguf = "/data/models/qwen4.gguf"
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("AGENT_TUNNEL_HOME", raising=False)
+    monkeypatch.delenv("AGENT_TUNNEL_HOME_DIR", raising=False)
+    monkeypatch.setenv("AGENT_TUNNEL_CONFIG", str(toml_path))
+
+    raw = load_central_config(toml_path)
+    assert resolve_state_dir(raw, repo_root=tmp_path) == xdg_state.resolve()
+
+    spec = resolve_llama_launch_spec(raw, repo_root=tmp_path)
+    assert spec["bin"] == str(llama_bin.resolve())
+    assert spec["gguf"] == "/data/models/qwen4.gguf"
+
+    cfg = Settings(_env_file=None)
+    assert cfg.home_dir == xdg_state.resolve()
+    assert cfg.db_path == xdg_state.resolve() / "agent_tunnel.db"
+    assert cfg.dsh_bin == str(dsh_bin.resolve())
+
+    # AGENT_TUNNEL_HOME env var overrides [server].state_dir
+    env_override = tmp_path / "env-override-state"
+    monkeypatch.setenv("AGENT_TUNNEL_HOME", str(env_override))
+    assert resolve_state_dir(raw, repo_root=tmp_path) == env_override.resolve()
+    cfg_env = Settings(_env_file=None)
+    assert cfg_env.home_dir == env_override.resolve()
+    assert cfg_env.db_path == env_override.resolve() / "agent_tunnel.db"
+
+
+def test_migrate_state_script_rewrites_db_and_toml(tmp_path: Path) -> None:
+    """`scripts/migrate-state.py --no-service` copies state, rewrites DB paths, and updates TOML."""
+    import importlib.util
+    import sqlite3
+
+    repo_root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location("migrate_state", repo_root / "scripts" / "migrate-state.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    src = tmp_path / "repo" / ".state"
+    dst = tmp_path / "xdg-state"
+    (src / "bin").mkdir(parents=True)
+    (src / "dsh").mkdir(parents=True)
+    (src / "models").mkdir(parents=True)
+    (src / "models" / "huge.gguf").write_text("weights", encoding="utf-8")
+    (src / "bin" / "dsh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (src / "dsh" / "patch-s1-deepseek.yml").write_text(
+        f'outputDirectory: "{src}/dsh/home/office-kit/outputs"\n', encoding="utf-8"
+    )
+
+    db = src / "agent_tunnel.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, worktree_path TEXT)")
+    conn.execute("CREATE TABLE agents (id TEXT PRIMARY KEY, worktree_path TEXT)")
+    conn.execute("CREATE TABLE media_assets (id TEXT PRIMARY KEY, local_path TEXT)")
+    conn.execute("INSERT INTO sessions VALUES ('s1', ?)", (f"{src}/scratch/s1",))
+    conn.execute("INSERT INTO agents VALUES ('a1', ?)", (f"{src}/scratch/s1",))
+    conn.execute("INSERT INTO media_assets VALUES ('m1', ?)", (f"{src}/files/s1/out/a.png",))
+    conn.commit()
+    conn.close()
+
+    toml_path = tmp_path / "repo" / "agent-tunnel.toml"
+    toml_path.write_text(
+        f"""
+[server]
+bind_host = "127.0.0.1"
+dsh_bin = "{src}/bin/dsh"
+""",
+        encoding="utf-8",
+    )
+
+    rc = mod.main([str(dst), "--source", str(src), "--config", str(toml_path), "--no-service"])
+    assert rc == 0
+    assert (dst / "bin" / "dsh").is_file()
+    assert not (dst / "models" / "huge.gguf").exists()  # models excluded by default
+
+    conn2 = sqlite3.connect(str(dst / "agent_tunnel.db"))
+    assert conn2.execute("SELECT worktree_path FROM sessions WHERE id='s1'").fetchone()[0] == f"{dst}/scratch/s1"
+    assert conn2.execute("SELECT worktree_path FROM agents WHERE id='a1'").fetchone()[0] == f"{dst}/scratch/s1"
+    assert conn2.execute("SELECT local_path FROM media_assets WHERE id='m1'").fetchone()[0] == f"{dst}/files/s1/out/a.png"
+    conn2.close()
+
+    assert f"{dst}/dsh/home/office-kit/outputs" in (dst / "dsh" / "patch-s1-deepseek.yml").read_text(encoding="utf-8")
+    updated_toml = toml_path.read_text(encoding="utf-8")
+    assert f'state_dir = "{dst}"' in updated_toml
+    assert f'dsh_bin = "{dst}/bin/dsh"' in updated_toml
+
+
 
 
 

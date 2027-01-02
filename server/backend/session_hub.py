@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 import shutil
@@ -15,6 +16,7 @@ from backend.drivers.base import AgentDriver, DriverEvent
 from backend.drivers.registry import DriverContext, DriverRegistry
 from backend.linux_supervisor import SleepInhibitor, detect_listening_ports
 from backend.local_gpu import LocalGpuScheduler
+from backend.media import MediaService, PreparedAttachment, format_attachments_manifest
 from backend.models import (
     AddAgentRequest,
     AgentRecord,
@@ -45,18 +47,21 @@ def _build_session_mcp_hint(
     local_id: str = "qwen4",
     local_label: str = "Qwen 4",
     local_provider: str = "opencode",
+    local_vision: bool = False,
 ) -> str:
     """Workspace hint, with the local-GPU delegation target derived from the
     configured llama model (``Settings.local_agent_id`` / ``local_agent_label``).
     ``_SESSION_MCP_HINT`` below is the Qwen4-default rendering kept for
     back-compat/tests; live sessions use :meth:`SessionHub._workspace_hint`."""
+    vision_note = ", vision-capable for images/screenshots" if local_vision else ""
     delegation_clause = (
-        f"Proactively delegate high-leverage local work via `board_invoke_subagent(provider=\"{local_provider}\", agent_id=\"{local_id}\", wait=false|true, timeout_sec=600, prompt=...)` "
-        "when handling: (a) parallel second-opinion code/security reviews of large diffs (`wait=false` while you continue), "
+        f"Proactively delegate self-contained or parallel local work via `board_invoke_subagent(provider=\"{local_provider}\", agent_id=\"{local_id}\", wait=false|true, timeout_sec=600, prompt=...)` "
+        "when handling: (a) interactive coding tasks, multi-file edits, or running test suites and fixing lint/type errors (`wait=true` or `wait=false`), "
         "(b) 100k+ token codebase/log/SQLite forensic scans across many files, "
-        "(c) privacy-sensitive local file processing, or "
-        "(d) deep background analysis/sweeps where ~1.5 tok/s local reasoning is a strength. "
-        "Prefer `wait=false` for parallel work so you don't block the user; keep fast targeted edits, high-level architecture, final synthesis, and Visualize updates in the lead agent.\n"
+        "(c) parallel second-opinion code/security reviews of large diffs (`wait=false` while you continue), "
+        "(d) privacy-sensitive local file processing"
+        + (", or (e) local image/screenshot/UI inspection via vision + headless browser MCP. " if local_vision else ". ")
+        + "Use `wait=false` to run parallel work without blocking the user, or `wait=true` when you need the result directly; keep high-level architecture, final synthesis, and Visualize updates in the lead agent.\n"
         if local_provider == "dsh"
         else f"Proactively delegate self-contained local work via `board_invoke_subagent(provider=\"{local_provider}\", agent_id=\"{local_id}\", prompt=...)` "
         "when handling: (a) bulk codebase/log/SQLite scans across many files, "
@@ -90,13 +95,19 @@ def _build_session_mcp_hint(
         "strictly grounded in verified work.\n"
         "   - Always include 2–4 concrete next-step buttons at the bottom using "
         "`<button class=\"action-btn\" data-chat-prompt=\"...\">Short label</button>` so the user can steer `Chat` in 1 tap.\n"
-        f"4. Local {local_label} delegation (`@{local_id}`, dual RTX 3090, 1M context, zero cloud quota cost): "
+        f"4. Local {local_label} delegation (`@{local_id}`, dual RTX 3090, 1M context, fast local inference{vision_note}, zero cloud quota cost): "
         + delegation_clause
         + "5. Scheduled wakeups (master agent): Use `board_schedule_wakeup(prompt=..., delay_seconds=... | run_at=...)` "
         "whenever you want to set a persistent timer (e.g. recheck a stock tomorrow at 9:00 AM) that wakes you up in "
-        "this session with a pre-filled prompt—survives daemon restarts and auto-resumes your thread. Use "
+        "this session with a pre-filled prompt—survives daemon restarts and auto-revives your thread. Use "
         "`board_list_schedules` to inspect upcoming timers (and the desktop's current local time) and "
-        "`board_cancel_schedule` to cancel one. Never run `sleep` in bash for delayed follow-ups.]"
+        "`board_cancel_schedule` to cancel one. Never run `sleep` in bash for delayed follow-ups.\n"
+        "6. Returning media & files to the user: Whenever you generate images, plots, videos, audio clips, PDFs, or "
+        "downloadable artifacts for the user, ALWAYS call `board_publish_media(source_path=..., caption=...)` (which "
+        "uploads to the Storage Tier, renders inline in Chat, and returns a permanent `embed_url` like "
+        "`/s/<session_id>/media/<media_id>` you can link in Chat or embed in `Visualize` HTML) or save the file into "
+        "`$AGENT_TUNNEL_OUTPUT_DIR`. NEVER cite local desktop `file:///` paths in Chat for user-facing outputs—the "
+        "user is reading from a remote mobile/web browser and cannot open Desktop `file://` URLs.]"
     )
 
 
@@ -172,6 +183,7 @@ class SessionHub:
         driver_factory: DriverFactory | None = None,
         driver_registry: DriverRegistry | None = None,
         gpu_scheduler: LocalGpuScheduler | None = None,
+        media: MediaService | None = None,
         llama_worker_relay_url: str | None = None,
         llama_worker_relay_token: str | None = None,
     ) -> None:
@@ -186,6 +198,7 @@ class SessionHub:
         self.on_schedule_fired = on_schedule_fired
         self.driver_registry = driver_registry or DriverRegistry(settings)
         self._driver_factory = driver_factory or self._default_driver_factory
+        self.media = media
         self._llama_worker_relay_url = llama_worker_relay_url
         self._llama_worker_relay_token = llama_worker_relay_token
         self.gpu_scheduler = gpu_scheduler or LocalGpuScheduler(
@@ -327,7 +340,10 @@ class SessionHub:
         else:
             session_id = f"sess_{uuid.uuid4().hex[:8]}"
         explicit_title = (req.title or "").strip()
-        resolved_title = explicit_title[:140] if explicit_title else derive_fallback_title(req.prompt)
+        fallback_seed = req.prompt.strip() or (
+            f"Shared {req.attachments[0].filename}" if req.attachments else "New Session"
+        )
+        resolved_title = explicit_title[:140] if explicit_title else derive_fallback_title(fallback_seed)
 
         if req.mode == "repo":
             if not req.repo_path:
@@ -384,23 +400,43 @@ class SessionHub:
             agent_rec = await self._spawn_agent_internal(session, spec, mcp_token)
             created_agents.append(agent_rec)
 
+        prepared_atts: list[PreparedAttachment] = []
+        if req.attachments and self.media is not None:
+            prepared_atts = await self.media.ingest_inputs(session_id, req.attachments)
+
         await self.on_session_created(session, created_agents)
+        prompt_payload: dict[str, Any] = {
+            "entry_type": "user_prompt",
+            "is_initial": True,
+            "target": "@session",
+            "text": req.prompt,
+            "hard_interrupt": False,
+        }
+        if prepared_atts:
+            prompt_payload["attachments"] = [p.asset.to_chat_dict() for p in prepared_atts]
+        elif req.attachments:
+            prompt_payload["attachments"] = [a.model_dump() for a in req.attachments]
         await self.store.append_event(
             session_id,
             "chat_entry",
             agent_id="user",
-            raw_payload={
-                "entry_type": "user_prompt",
-                "is_initial": True,
-                "target": "@session",
-                "text": req.prompt,
-                "hard_interrupt": False,
-            },
+            raw_payload=prompt_payload,
         )
         await self.sleep_inhibitor.acquire(session_id)
 
         # Dispatch initial prompt according to routing mode / preset
-        await self._dispatch_initial_prompts(session, created_agents, specs, req.prompt)
+        effective_prompt = req.prompt or (
+            "Please inspect the attached file(s) and help me with them."
+            if prepared_atts
+            else req.prompt
+        )
+        if prepared_atts and self.media is not None:
+            effective_prompt = effective_prompt + format_attachments_manifest(
+                prepared_atts, output_dir=self.media.session_outbox_dir(session_id)
+            )
+        await self._dispatch_initial_prompts(
+            session, created_agents, specs, effective_prompt, attachments=prepared_atts
+        )
         return session, created_agents
 
     async def add_agent(self, session_id: str, req: AddAgentRequest) -> AgentRecord:
@@ -465,18 +501,36 @@ class SessionHub:
         # so the user's message can never receive a lower seq_id than the agent's prior reply.
         await self.flush_session_drivers(session_id)
 
+        prepared_atts: list[PreparedAttachment] = []
+        if req.attachments and self.media is not None:
+            prepared_atts = await self.media.ingest_inputs(session_id, req.attachments)
+
+        steer_payload: dict[str, Any] = {
+            "entry_type": "user_prompt",
+            "is_initial": False,
+            "target": target,
+            "text": req.text,
+            "hard_interrupt": req.hard_interrupt,
+        }
+        if prepared_atts:
+            steer_payload["attachments"] = [p.asset.to_chat_dict() for p in prepared_atts]
+        elif req.attachments:
+            steer_payload["attachments"] = [a.model_dump() for a in req.attachments]
+
         await self.store.append_event(
             session_id,
             "chat_entry",
             agent_id="user",
-            raw_payload={
-                "entry_type": "user_prompt",
-                "is_initial": False,
-                "target": target,
-                "text": req.text,
-                "hard_interrupt": req.hard_interrupt,
-            },
+            raw_payload=steer_payload,
         )
+
+        effective_text = req.text or (
+            "Please inspect the attached file(s)." if prepared_atts else req.text
+        )
+        if prepared_atts and self.media is not None:
+            effective_text = effective_text + format_attachments_manifest(
+                prepared_atts, output_dir=self.media.session_outbox_dir(session_id)
+            )
 
         await self.sleep_inhibitor.acquire(session_id)
         errors: list[str] = []
@@ -487,12 +541,17 @@ class SessionHub:
                     continue
                 self._prepare_turn_waiter(session_id, a.id)
                 turn_text = (
-                    await self._build_resume_prompt(session, req.text)
+                    await self._build_resume_prompt(session, effective_text)
                     if was_revived
-                    else req.text
+                    else effective_text
                 )
                 await self._dispatch_turn(
-                    session, a, turn_text, is_steer=not was_revived, hard_interrupt=req.hard_interrupt
+                    session,
+                    a,
+                    turn_text,
+                    is_steer=not was_revived,
+                    hard_interrupt=req.hard_interrupt,
+                    attachments=prepared_atts,
                 )
                 dispatched.append(a.id)
             except Exception as exc:
@@ -645,17 +704,27 @@ class SessionHub:
         *,
         is_steer: bool = False,
         hard_interrupt: bool = False,
+        attachments: list[PreparedAttachment] | None = None,
     ) -> None:
         key = (session.id, agent.id)
         driver = self._drivers.get(key)
         if not driver:
             return
 
-        if not self._is_local_gpu(agent.provider):
+        async def _invoke(drv: AgentDriver) -> None:
             if is_steer:
-                await driver.steer_turn(text, hard_interrupt=hard_interrupt)
+                if attachments:
+                    await drv.steer_turn(text, hard_interrupt=hard_interrupt, attachments=attachments)
+                else:
+                    await drv.steer_turn(text, hard_interrupt=hard_interrupt)
             else:
-                await driver.send_turn(text)
+                if attachments:
+                    await drv.send_turn(text, attachments=attachments)
+                else:
+                    await drv.send_turn(text)
+
+        if not self._is_local_gpu(agent.provider):
+            await _invoke(driver)
             return
 
         # Local GPU provider (opencode/dsh): enforce max_concurrent_local_agents cleanly.
@@ -672,10 +741,7 @@ class SessionHub:
         if pos == 0:
             # GPU immediately granted (either already owned or free slot acquired)
             try:
-                if is_steer:
-                    await driver.steer_turn(text, hard_interrupt=hard_interrupt)
-                else:
-                    await driver.send_turn(text)
+                await _invoke(driver)
             except Exception:
                 self.gpu_scheduler.release(session.id, agent.id)
                 raise
@@ -692,10 +758,7 @@ class SessionHub:
                     self.gpu_scheduler.release(session.id, agent.id)
                     return
                 await self.sleep_inhibitor.acquire(session.id)
-                if is_steer:
-                    await live_driver.steer_turn(text, hard_interrupt=hard_interrupt)
-                else:
-                    await live_driver.send_turn(text)
+                await _invoke(live_driver)
             except asyncio.CancelledError:
                 if not self._shutting_down:
                     try:
@@ -1047,6 +1110,7 @@ class SessionHub:
             self.settings.local_agent_id,
             self.settings.local_agent_label,
             self.settings.effective_local_provider,
+            local_vision=self.settings.local_llm_vision,
         )
         if not session.yolo_mode:
             return hint
@@ -1293,13 +1357,17 @@ class SessionHub:
         agents: list[AgentRecord],
         specs: list[AgentSpec],
         prompt: str,
+        *,
+        attachments: list[PreparedAttachment] | None = None,
     ) -> None:
         spec_by_id = {s.id: s for s in specs}
         if session.preset == "implement_review" and len(agents) >= 2:
             # Start implementer immediately; reviewer joins automatically upon completion or manual steer
             primary = agents[0]
             p_text = (spec_by_id[primary.id].initial_prompt or prompt) + self._workspace_hint(session)
-            await self._dispatch_turn(session, primary, p_text, is_steer=False, hard_interrupt=False)
+            await self._dispatch_turn(
+                session, primary, p_text, is_steer=False, hard_interrupt=False, attachments=attachments
+            )
             return
 
         if session.routing_mode == "lead_agent" and session.lead_agent_id:
@@ -1311,12 +1379,16 @@ class SessionHub:
                     f"Peers on your MCP Blackboard: {peer_names or 'none'}.\n\nGoal: {prompt}"
                     + self._workspace_hint(session)
                 )
-                await self._dispatch_turn(session, lead_agent, lead_prompt, is_steer=False, hard_interrupt=False)
+                await self._dispatch_turn(
+                    session, lead_agent, lead_prompt, is_steer=False, hard_interrupt=False, attachments=attachments
+                )
                 return
 
         for a in agents:
             text = (spec_by_id[a.id].initial_prompt or prompt) + self._workspace_hint(session)
-            await self._dispatch_turn(session, a, text, is_steer=False, hard_interrupt=False)
+            await self._dispatch_turn(
+                session, a, text, is_steer=False, hard_interrupt=False, attachments=attachments
+            )
 
     def _default_driver_factory(
         self, session: SessionRecord, agent: AgentRecord, mcp_url: str, mcp_token: str
@@ -1426,8 +1498,30 @@ class SessionHub:
             await self.store.create_gate(gate)
             await self.on_gate_created(session, gate)
             return
+        elif event.kind == "media_output":
+            if self.media is not None and event.payload.get("data_b64"):
+                try:
+                    raw_bytes = base64.b64decode(str(event.payload["data_b64"]))
+                    await self.media.publish_inline_bytes(
+                        session,
+                        raw_bytes,
+                        mime_type=str(event.payload.get("mime_type") or "application/octet-stream"),
+                        filename=str(event.payload.get("filename") or "output.bin"),
+                        agent_id=agent.id,
+                        origin="agent_block",
+                        post_to_chat=True,
+                    )
+                except Exception:
+                    logger.warning("Failed capturing native media_output from %s/%s", session.id, agent.id, exc_info=True)
         elif event.kind == "message":
             msg_text = str(event.payload.get("text") or "")
+            if msg_text.strip() and self.media is not None:
+                try:
+                    msg_text = await self.media.rewrite_agent_message_links(
+                        session, msg_text, agent_id=agent.id
+                    )
+                except Exception:
+                    logger.debug("Failed rewriting agent file:// links", exc_info=True)
             self._last_messages[(session.id, agent.id)] = msg_text
             if msg_text.strip():
                 await self.store.append_event(

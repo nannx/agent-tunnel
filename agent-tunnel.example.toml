@@ -1,7 +1,8 @@
-# Centralized configuration connecting the 3 self-contained agent-tunnel components:
+# Centralized configuration connecting the 4 self-contained agent-tunnel components:
 #   1. server/  — Headless multi-agent orchestrator daemon (desktop / GPU workstation)
 #   2. gateway/ — Always-on 24/7 Edge Staging & Routing Tier (Raspberry Pi / LAN host)
 #   3. client/  — Mobile/web PWA (served by gateway/ or server/, or standalone)
+#   4. storage/ — Optional dedicated 24/7 Media & File Storage Tier (Rust binary)
 #
 # Copy to `agent-tunnel.toml` (gitignored) and fill in your host details.
 # Every component also supports standalone environment variable overrides when deployed independently.
@@ -18,6 +19,10 @@ lan_ip = "192.168.1.50"
 macs = ["aa:bb:cc:dd:ee:ff"]
 bind_host = "127.0.0.1"
 bind_port = 8443
+# Optional centralized mutable state directory (SQLite DB, visualizations, scratch, local tools).
+# Precedence: AGENT_TUNNEL_HOME env > [server].state_dir > <repo>/.state (dev/test fallback).
+# Recommended for production: state_dir = "~/.local/state/agent-tunnel"
+# state_dir = "~/.local/state/agent-tunnel"
 require_tailscale_header = true
 dev_local_bypass = false
 # Optional extra CORS origins when `client/` is deployed on a separate host/origin
@@ -25,6 +30,7 @@ allowed_cors_origins = []
 # Agent CLI binaries (auto-discovered if omitted)
 agy_bin = "agy"
 codex_bin = "codex"
+dsh_bin = "dsh"
 ntfy_base_url = "http://127.0.0.1:2586"
 ntfy_topic = "agent-tunnel"
 registered_repos = []
@@ -50,7 +56,7 @@ worker_reasoning_effort = "xhigh"
 # Supports both `backend = "strata"` (`strata serve`) and `backend = "llama"` (`llama-server`).
 # Uncomment and define one or more `[llm.models."<profile>"]` blocks for 1-command model switching:
 # [llm.local]
-# bin = ".state/bin/llama/llama-server"
+# bin = ".state/bin/llama/llama-server"   # or omit to auto-resolve <state_dir>/bin/llama/llama-server
 # host = "127.0.0.1"
 # port = 8090
 # parallel = 2
@@ -65,13 +71,14 @@ worker_reasoning_effort = "xhigh"
 # backend = "strata"
 # local_provider = "dsh"
 # bin = "~/.local/bin/strata"
-# strata_config = "~/.local/share/strata/install/strata-deepseek-v4.1-flash-gsq-rco-iq2_xxs.json"
+# strata_config = "~/.local/share/strata/install/strata-deepseek-v4.1-flash-gsq-rco-iq1_m.json"
 # host = "127.0.0.1"
 # port = 8090
 # context_limit = 1048576
+# # Vision is auto-detected from `strata_config` (`dsv41_mmproj` / `--mmproj`); set `vision = false` to override.
 # slot_isolation = false
 # slot0_reasoning_effort = "none"
-# slot0_timeout_sec = 240
+# slot0_timeout_sec = 120
 # slot0_visualize_enabled = false
 # worker_reasoning_effort = "high"
 #
@@ -130,6 +137,28 @@ allowed_origins = []
 token = ""
 # Optional 24/7 ntfy endpoint hosted on the gateway (overrides server.ntfy_base_url)
 ntfy_base_url = ""
+
+[storage]
+# Optional 4th tier: dedicated always-on Linux media/object storage node (e.g., LAN mini-PC / Surface Book)
+# running the lightweight Rust `storage/` (`agent-tunnel-storage`) binary behind `tailscale serve`.
+enabled = false
+ssh_target = "user@storage-host"
+# Public Tailscale HTTPS URL reachable by Phone/Web (LAN and 5G)
+public_url = "https://storage-host.your-tailnet.ts.net:8443"
+# Optional fast LAN endpoint for Desktop server (defaults to public_url over direct LAN Tailscale)
+lan_url = ""
+bind_host = "127.0.0.1"
+bind_port = 8788
+tailscale_port = 8443
+data_dir = "~/.local/state/agent-tunnel-storage"
+# Shared HMAC-SHA256 signing & admin secret (auto-generate with `openssl rand -hex 32`)
+secret = ""
+presign_ttl_sec = 3600
+max_upload_mb = 500
+max_disk_gb = 100
+orphan_upload_ttl_hours = 24
+# Origins permitted by CORS (automatically includes gateway.public_url, server.public_url, client.public_url)
+allowed_origins = []
 
 [client]
 # Leave `server_url` empty when served same-origin by `gateway/` (recommended) or `server/`.

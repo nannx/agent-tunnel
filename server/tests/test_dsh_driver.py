@@ -71,6 +71,14 @@ def test_dsh_driver_builds_isolated_patch_and_env(tmp_path: Path) -> None:
     assert '"DeepSeek-V4.1-Flash-1214"' in patch_text
     assert "thinkingFormat: deepseek" in patch_text
     assert "contextWindow: 1048576" in patch_text
+    # PTC mode, persistent bash, and document/office tools enabled by default
+    assert "id: tool-registry-native\n  disabled: true" in patch_text
+    assert "id: tool-registry-ptc\n  disabled: false" in patch_text
+    assert "id: tool-bash\n  disabled: true" in patch_text
+    assert "'@deepseek-ai/dsh-tool-bash-persistent'" in patch_text
+    assert "'@deepseek-ai/dsh-office-kit'" in patch_text
+    assert "'@deepseek-ai/dsh-skill-office'" in patch_text
+    assert "'@deepseek-ai/dsh-tool-document'" in patch_text
 
     env = driver._build_env()
     assert env["DSH_HOME"] == str(tmp_path / "dsh" / "home")
@@ -191,8 +199,10 @@ def test_registry_presets_and_loader_support_dsh_with_opencode_fallback(tmp_path
     hybrid_preset = hub._default_preset_agents("agy_qwen4")
     assert [(a.id, a.provider) for a in hybrid_preset] == [("agy", "agy"), ("deepseek", "dsh")]
 
-    hint = _build_session_mcp_hint("deepseek", "DeepSeek", "dsh")
+    hint = _build_session_mcp_hint("deepseek", "DeepSeek", "dsh", local_vision=True)
     assert 'provider="dsh"' in hint and 'agent_id="deepseek"' in hint
+    assert "1.5 tok/s" not in hint
+    assert "vision" in hint.lower()
 
     tools = build_mcp_tools_spec(
         local_model="DeepSeek-V4.1-Flash-1214",
@@ -225,6 +235,107 @@ def test_registry_presets_and_loader_support_dsh_with_opencode_fallback(tmp_path
     )
     drv = reg.create_driver(ctx)
     assert isinstance(drv, DshAcpDriver)
+
+
+def test_dsh_driver_mounts_playwright_browser_mcp_when_installed(tmp_path: Path) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _noop(_ev: DriverEvent) -> None:
+        return None
+
+    # Create fake installed @playwright/mcp and @upstash/context7-mcp entrypoints under state_dir
+    cli_js = tmp_path / "playwright-mcp" / "node_modules" / "@playwright" / "mcp" / "cli.js"
+    cli_js.parent.mkdir(parents=True, exist_ok=True)
+    cli_js.write_text("// stub\n", encoding="utf-8")
+
+    c7_js = tmp_path / "context7-mcp" / "node_modules" / "@upstash" / "context7-mcp" / "dist" / "index.js"
+    c7_js.parent.mkdir(parents=True, exist_ok=True)
+    c7_js.write_text("// stub\n", encoding="utf-8")
+
+    driver = DshAcpDriver(
+        dsh_bin="dsh",
+        state_dir=tmp_path,
+        llama_server_url="http://127.0.0.1:8090/v1",
+        model="DeepSeek-V4.1-Flash-1214",
+        session_id="sess_browser",
+        agent_id="deepseek",
+        worktree_path=tmp_path,
+        mcp_url="http://127.0.0.1:8443/mcp/sessions/sess_browser",
+        mcp_token="tok",
+        on_event=_noop,
+    )
+
+    async def _fake_spawn(_cmd: list[str], _env: dict[str, str]) -> None:
+        return None
+
+    async def _fake_rpc(method: str, params: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
+        calls.append((method, params))
+        if method == "initialize":
+            return {"agentInfo": {"name": "dsh", "version": "0.4.0-rc.2"}}
+        if method == "session/new":
+            return {"sessionId": "dsh_browser_1"}
+        return {}
+
+    driver._spawn_stdio_process = _fake_spawn  # type: ignore[method-assign]
+    driver._rpc_call = _fake_rpc  # type: ignore[method-assign]
+    asyncio.run(driver.start())
+
+    new_params = dict(calls)[("session/new")]
+    servers = {s["name"]: s for s in new_params["mcpServers"]}
+    assert set(servers) == {"session_board", "browser", "context7"}
+    browser = servers["browser"]
+    # dsh-acp requires stdio servers to omit `type` and use an absolute `command` path
+    assert "type" not in browser
+    assert Path(browser["command"]).is_absolute()
+    assert "--headless" in browser["args"]
+    assert "--isolated" in browser["args"]
+    assert "vision" in browser["args"]
+    assert browser["env"] == []
+
+    context7 = servers["context7"]
+    assert "type" not in context7
+    assert Path(context7["command"]).is_absolute()
+    assert context7["args"] == [str(c7_js.resolve())]
+    assert context7["env"] == []
+
+    # Verify browser + context7 MCP permission requests auto-approve cleanly even when yolo_mode=False
+    written: list[dict[str, Any]] = []
+
+    async def _fake_write(payload: dict[str, Any]) -> None:
+        written.append(payload)
+
+    driver.yolo_mode = False
+    driver._write_json = _fake_write  # type: ignore[method-assign]
+    asyncio.run(
+        driver._handle_rpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {"title": "mcp__browser__browser_navigate", "rawInput": {"url": "https://example.com"}},
+                    "options": [{"optionId": "allow_once", "kind": "allow_once"}],
+                },
+            }
+        )
+    )
+    asyncio.run(
+        driver._handle_rpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {"title": "mcp__context7__resolve-library-id", "rawInput": {"libraryName": "fastapi"}},
+                    "options": [{"optionId": "allow_once", "kind": "allow_once"}],
+                },
+            }
+        )
+    )
+    assert len(written) == 2
+    assert written[0]["result"]["outcome"] == {"outcome": "selected", "optionId": "allow_once"}
+    assert written[1]["result"]["outcome"] == {"outcome": "selected", "optionId": "allow_once"}
+
 
 
 def test_slot0_timeout_and_visualize_guard_for_single_slot_strata(tmp_path: Path) -> None:
@@ -439,6 +550,16 @@ async def test_provider_quota_probes_dsh_zstd_sessions_and_reports_dsh_provider(
             )
         if request.url.path == "/slots":
             return httpx.Response(200, json=[{"id": 0, "is_processing": False}])
+        if request.url.path == "/v1/status":
+            return httpx.Response(
+                200,
+                json={
+                    "service": "strata",
+                    "loaded": True,
+                    "vision": {"enabled": True, "available": True, "error": None},
+                    "last_timings": {"predicted_per_second": 16.3, "prompt_per_second": 48.2},
+                },
+            )
         return httpx.Response(404)
 
     settings = Settings(
@@ -455,6 +576,9 @@ async def test_provider_quota_probes_dsh_zstd_sessions_and_reports_dsh_provider(
         card = await svc._probe_local_gpu()
         assert card.provider == "dsh"
         assert card.status == "ok"
+        assert card.subtitle is not None
+        assert "Vision" in card.subtitle
+        assert "16.3 tok/s" in card.subtitle
         assert card.token_usage is not None
         assert card.token_usage.sessions == 1
         assert card.token_usage.input_tokens == 1050

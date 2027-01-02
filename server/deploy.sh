@@ -5,7 +5,7 @@ set -Eeuo pipefail
 # Supports local deployment OR pushing `server/` + centralized `agent-tunnel.toml` to a remote Linux host.
 #
 # Usage:
-#   ./server/deploy.sh [--config agent-tunnel.toml] [--skip-deps] [--enable-service]
+#   ./server/deploy.sh [--config agent-tunnel.toml] [--skip-deps] [--enable-service] [--with-local-llm] [--restart]
 #   ./server/deploy.sh --ssh user@gpu-box [--remote-dir ~/agent-tunnel-server] [--enable-service]
 
 SERVER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,6 +21,7 @@ REMOTE_DIR="~/agent-tunnel-server"
 SKIP_DEPS=0
 ENABLE_SERVICE=0
 RESTART_SERVICE=0
+WITH_LOCAL_LLM=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,6 +31,7 @@ while [[ $# -gt 0 ]]; do
     --skip-deps) SKIP_DEPS=1; shift ;;
     --enable-service) ENABLE_SERVICE=1; shift ;;
     --restart) RESTART_SERVICE=1; shift ;;
+    --with-local-llm|--with-local-llama) WITH_LOCAL_LLM=1; shift ;;
     -h|--help)
       sed -n '3,10p' "$0"
       exit 0
@@ -62,6 +64,7 @@ if [[ -f "$REPO_ROOT/scripts/agent-tunnel-ctl.sh" ]]; then
   CTL_ARGS=(install --skip-client)
   [[ "$SKIP_DEPS" -eq 1 ]] && CTL_ARGS+=(--skip-deps)
   [[ "$ENABLE_SERVICE" -eq 1 ]] && CTL_ARGS+=(--enable-service)
+  [[ "$WITH_LOCAL_LLM" -eq 1 ]] && CTL_ARGS+=(--with-local-llm)
   log "Installing server via monorepo controller..."
   "$REPO_ROOT/scripts/agent-tunnel-ctl.sh" "${CTL_ARGS[@]}"
   if [[ "$RESTART_SERVICE" -eq 1 ]]; then
@@ -74,7 +77,7 @@ fi
 UV_BIN="$(command -v uv || echo "$HOME/.local/bin/uv")"
 if [[ "$SKIP_DEPS" -eq 0 ]]; then
   log "Syncing standalone Python env in ${SERVER_DIR}/.venv ..."
-  "$UV_BIN" --directory "$SERVER_DIR" sync
+  "$UV_BIN" --directory "$SERVER_DIR" sync --extra imaging
 fi
 
 BIND_HOST="127.0.0.1"
@@ -87,7 +90,11 @@ if [[ -f "$CONFIG_FILE" && -f "$LOADER" ]]; then
   BIND_PORT="${BIND_PORT:-8443}"
 fi
 
-STATE_DIR="${AGENT_TUNNEL_HOME:-$SERVER_DIR/.state}"
+STATE_DIR="${AGENT_TUNNEL_HOME:-}"
+if [[ -z "$STATE_DIR" && -f "$CONFIG_FILE" && -f "$LOADER" ]]; then
+  STATE_DIR="$(python3 "$LOADER" --config "$CONFIG_FILE" --state-dir 2>/dev/null || true)"
+fi
+STATE_DIR="${STATE_DIR:-$SERVER_DIR/.state}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$STATE_DIR/systemd" "$UNIT_DIR"
 UNIT_PATH="$STATE_DIR/systemd/agent-tunnel.service"

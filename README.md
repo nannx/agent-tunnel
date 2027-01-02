@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](./LICENSE)
 
-Native Linux (`systemd`, zero Docker), modular **3-component** headless orchestration platform connecting your phone or browser over **Tailscale** through an always-on **24/7 Edge Staging Gateway** (`gateway/` — Rust or Python) to `N` isolated parallel coding-agent sessions (**Antigravity**, **OpenCode** backed by local `llama.cpp`, **Codex**, and custom `[agents.*]` ACP CLIs) on a sleep-on-idle GPU workstation (`server/`).
+Native Linux (`systemd`, zero Docker), modular **4-component** headless orchestration platform connecting your phone or browser over **Tailscale** through an always-on **24/7 Edge Staging Gateway** (`gateway/` — Rust or Python) and optional **24/7 Media Storage Tier** (`storage/` — Rust) to `N` isolated parallel coding-agent sessions (**Antigravity**, **DeepSeek Harness (`dsh`)** backed by local **Strata**, **OpenCode** backed by `llama.cpp`, **Codex**, and custom `[agents.*]` ACP CLIs) on a sleep-on-idle GPU workstation (`server/`).
 
 ## Highlights
 
@@ -10,6 +10,8 @@ Native Linux (`systemd`, zero Docker), modular **3-component** headless orchestr
 - **Dual-Runtime Edge Gateway (1-Flag Rust / Python Switch):** Run the ultra-lean **Rust** gateway (`gateway/rust/`, `5.1 MiB` ARM64 binary, ~7.5 MiB PSS, zero Python runtime dependencies on the Pi) or flip back to the **Python** FastAPI gateway with a single config key (`[gateway].runtime = "rust" | "python"`). Both share the exact same SQLite WAL database (`gateway.db`), `viz_cache/`, and canonical wire contract ([`protocol/worker_tunnel.json`](./protocol/worker_tunnel.json)).
 - **Durable Staging & Automatic Wake:** Sending a prompt, creating a session, or tapping an approval gate while the desktop sleeps immediately stages the command in a durable FIFO outbox (with `X-Idempotency-Key`), triggers Wake-on-LAN / WoWLAN, and drains in order once the workstation resumes.
 - **Activity-Aware Sleep, Stackable `+1hr` Keep-Awake & DST-Safe Cron Wakeups:** Active `RUNNING`/`QUEUED` agents and unlocked local KDE desktops automatically block auto-sleep; tap **`+1hr`** in the PWA to cumulatively stack Keep-Awake holds (up to 24h) or schedule recurring 5-field cron / one-shot wakeups backed by hardware RTC + Pi backup wake sync.
+- **Multimodal Inputs, Inline PDF/Media Cards & 4th-Tier Rust Storage (`storage/`):** Attach images, videos (auto-extracted storyboard frames), audio, PDFs (Page-1 WebP previews + full-screen lightbox), and files from mobile/web. Direct-to-Storage presigned uploads (`protocol/storage_presign.json`) keep large binaries off the Pi while agents publish outputs cleanly via `board_publish_media`.
+- **Fast Local GPU Models (Strata / `llama.cpp` + Vision + Headless Browser MCP):** Switch local models in 1 command (`agent-tunnel llm use <profile>`), including **Strata + DeepSeek-V4.1-Flash (`dsh`)** with automatic `mmproj` vision detection, pre-sleep VRAM/RAM unload (`agent-tunnel-strata-presleep.service`), optional `@playwright/mcp` browser tools (`agent-tunnel setup-browser-mcp`), and live `tok/s` + Vision monitoring (`agent-tunnel doctor` & Quota Dashboard).
 - **Pure-Compute Loopback Worker:** `server/` binds strictly to `127.0.0.1:8443` with **zero inbound exposure** and dials outbound to `gateway/` over an authenticated Tailscale `WSS /internal/worker/link` tunnel with active heartbeat drop detection.
 
 ## Architecture
@@ -59,55 +61,68 @@ Measured apples-to-apples on a **Raspberry Pi 5 (ARM64)** against the live produ
 | **`GET /api/v1/gateway/status` (c=8)** | `1,986 RPS` · p50 `3.80 ms` | **`7,671 RPS`** · p50 **`0.80 ms`** | **3.86× RPS** |
 | **`GET /` SPA `index.html` (c=8)** | `773 RPS` · p50 `10.14 ms` | **`6,806 RPS`** · p50 **`0.88 ms`** | **8.8× RPS** |
 
-## 3 Self-Contained Components
+## 4 Self-Contained Components
 
 Every component is cleanly isolated and can be deployed **independently to different machines**, wired together by one centralized [`agent-tunnel.toml`](./agent-tunnel.example.toml) configuration file:
 
 ```text
 agent-tunnel/
-├── agent-tunnel.example.toml     # Centralized config template connecting server, gateway & client
+├── agent-tunnel.example.toml     # Centralized config template connecting server, gateway, storage & client
 ├── agent-tunnel.toml             # Active deployment topology & shared config (gitignored)
 ├── config/
 │   └── loader.py                 # Zero-dependency stdlib TOML loader (Python 3.11+)
 ├── protocol/
-│   └── worker_tunnel.json        # Canonical WorkerTunnel WSS JSON contract + 7 golden fixtures (Python & Rust)
+│   ├── worker_tunnel.json        # Canonical WorkerTunnel WSS JSON contract + 7 golden fixtures (Python & Rust)
+│   └── storage_presign.json      # Canonical HMAC-SHA256 Storage presign contract + golden fixtures (Python & Rust)
 ├── server/                       # 1. SERVER — Desktop / GPU Workstation Orchestrator (Loopback 127.0.0.1)
-│   ├── pyproject.toml            # Standalone Python package
-│   ├── deploy.sh                 # Local or remote SSH server deployment
-│   ├── backend/                  # FastAPI (routes/), FastMCP, drivers, PowerManager, cron Scheduler, WorkerLink, SQLite
+│   ├── pyproject.toml            # Standalone Python package (with optional [imaging] Pillow extra)
+│   ├── deploy.sh                 # Local or remote SSH server deployment (--with-local-llm supported)
+│   ├── backend/                  # FastAPI (routes/), FastMCP, drivers (agy/codex/dsh/opencode), media pipeline, PowerManager, cron Scheduler
 │   ├── systemd/                  # Reference systemd unit template
-│   ├── scripts/                  # enable_sleep_wake.sh (RAM-tmpfs VRAM + WoWLAN), enable_tailscale.sh (direct mode)
-│   └── tests/                    # Server, cron scheduler, power & lifecycle pytest suite
+│   ├── scripts/                  # enable_sleep_wake.sh (RAM-tmpfs VRAM + Strata pre-sleep + WoWLAN), enable_tailscale.sh (direct mode)
+│   └── tests/                    # Server, media, dsh/Strata, cron scheduler, power & lifecycle pytest suite
 ├── gateway/                      # 2. GATEWAY — Always-On 24/7 Edge Staging & Routing Tier (Raspberry Pi / LAN)
 │   ├── rust/                     # Rust gateway crate (Axum/Tokio/SQLite actor, build.rs codegen, zig cc ARM64 build)
 │   ├── app.py / routes/          # Python fallback runtime (FastAPI/Uvicorn; runtime="python")
 │   ├── store.py / outbox.py      # SQLite WAL read mirror, viz cache, FIFO idempotent command outbox
+│   ├── presign.py                # HMAC presign minting for direct-to-storage mobile uploads
 │   ├── tunnel.py / transport.py  # Outbound Desktop->Gateway WSS tunnel + unified UpstreamTransport
 │   ├── replicator.py             # Live frame replication & fleet/viz cache sync
 │   ├── worker_fsm.py / wol.py    # Lazy-wake lifecycle FSM + UDP WoL magic packets
 │   ├── install.sh / deploy.sh    # Self-contained systemd + tailscale serve + ntfy installer & SSH deployer (1-flag runtime flip)
 │   └── tests/                    # Gateway unit, WoL, protocol conformance & Python<->Rust cross-process E2E tests
-├── client/                       # 3. CLIENT — Mobile/Web PWA (Served by Gateway, Server, or Standalone)
+├── storage/                      # 3. STORAGE — Optional 24/7 Media & File Storage Tier (Rust, ~1.7 MiB binary)
+│   ├── Cargo.toml / src/         # Axum/Tokio object store: chunked uploads, HTTP 206 Range streaming, orphan GC
+│   ├── install.sh / deploy.sh    # Self-contained systemd + tailscale serve installer & SSH deployer (x86_64 & ARM64)
+│   └── tests/                    # Rust integration & presign contract tests
+├── client/                       # 4. CLIENT — Mobile/Web PWA (Served by Gateway, Server, or Standalone)
 │   ├── package.json              # Standalone React + Vite + Tailwind + Vitest project
 │   ├── deploy.sh                 # Build + generate runtime-config.json (+ optional static host deploy)
-│   ├── public/                   # Offline-capable Service Worker (sw.js v4) & manifest
-│   └── src/                      # Chat, Visualize, ScheduleModal, +1hr Keep-Awake, gateway WS stream, direct fallback
-├── scripts/agent-tunnel-ctl.sh   # Unified monorepo controller (install/uninstall/deploy/llm/audit)
+│   ├── public/                   # Offline-capable Service Worker (sw.js) & manifest
+│   └── src/                      # Chat, MediaCards + PDF Lightbox, Visualize, ScheduleModal, +1hr Keep-Awake, Quota Dashboard
+├── scripts/
+│   ├── agent-tunnel-ctl.sh       # Unified monorepo controller (install/uninstall/deploy/llm/doctor/migrate-state/setup-browser-mcp/audit)
+│   ├── llama-server-launch.py    # Config-driven local GPU launcher (Strata & llama.cpp)
+│   └── migrate-state.py          # Atomic state migrator (<repo>/.state -> ~/.local/state/agent-tunnel)
 ├── install.sh / uninstall.sh     # Atomic transactional installer & zero-leftover uninstaller
-└── .state/                       # ALL mutable runtime state (gitignored)
+└── .state/                       # Default dev/test mutable state dir (override via [server].state_dir or AGENT_TUNNEL_HOME; gitignored)
 ```
 
 ## Quick Start
 
 ```bash
 cp agent-tunnel.example.toml agent-tunnel.toml
-# Edit agent-tunnel.toml with your server, gateway (Pi), and client settings
+# Edit agent-tunnel.toml with your server, gateway (Pi), storage (optional), and client settings
 # Set [gateway].runtime = "rust" (recommended for Pi) or "python" (fallback)
+
+# Optional OS tools on desktop for video storyboards & PDF Page-1 WebP previews:
+sudo apt install ffmpeg poppler-utils
 
 # Deploy individual components to their target machines:
 ./client/deploy.sh                # Build client/dist + runtime-config.json (or --target user@host:/var/www)
-./server/deploy.sh                # Stage desktop server systemd unit & dependencies (loopback 127.0.0.1:8443)
+./server/deploy.sh --enable-service --with-local-llm  # Stage desktop server (+ optional local LLM service)
 ./gateway/deploy.sh               # Deploy gateway/ (+ client/dist + optional 24/7 ntfy) over SSH to [gateway].ssh_target
+./storage/deploy.sh               # (Optional) Deploy storage/ Rust binary over SSH to [storage].ssh_target
 
 # Switch Pi gateway runtime on demand with 1 flag:
 ./gateway/deploy.sh --runtime rust
@@ -115,6 +130,9 @@ cp agent-tunnel.example.toml agent-tunnel.toml
 
 # Or use the unified controller:
 ./scripts/agent-tunnel-ctl.sh deploy all
+agent-tunnel doctor               # Live 4-tier health, LLM tok/s, Vision, storage & toolchain check
+agent-tunnel llm list             # Inspect configured local GPU profiles & live Strata/llama telemetry
+agent-tunnel setup-browser-mcp    # (Optional) Install local @playwright/mcp headless browser for @deepseek
 ```
 
 ### Desktop Host Setup (Sleep/Wake + Headless Reboot Resilience)
@@ -140,15 +158,18 @@ DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent agy login --no-browser
 ## Verification & Tests
 
 ```bash
-# Run Rust gateway build, integration tests & 7-fixture protocol conformance suite
-cargo build --manifest-path gateway/rust/Cargo.toml
+# Run Rust gateway & storage builds and integration tests
 cargo test --manifest-path gateway/rust/Cargo.toml
+cargo test --manifest-path storage/Cargo.toml
 
-# Run all server + gateway + cross-process Python<->Rust E2E + config tests
+# Run all server + gateway + media + dsh/Strata + config tests
 uv run pytest -v
 
 # Run standalone client unit tests & production build
 npm --prefix client test -- --run && npm --prefix client run build
+
+# Live 4-tier health & monitoring check
+agent-tunnel doctor
 ```
 
 ## License

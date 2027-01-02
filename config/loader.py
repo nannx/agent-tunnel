@@ -130,6 +130,33 @@ def _resolve_repo_path(raw: str | Path | None, repo_root: Path) -> Path | None:
     return p.resolve()
 
 
+def resolve_state_dir(
+    cfg: dict[str, Any],
+    *,
+    repo_root: str | Path | None = None,
+    ignore_env: bool = False,
+) -> Path:
+    """Resolve the centralized mutable state directory.
+
+    Precedence:
+      1. `AGENT_TUNNEL_HOME` env var (unless `ignore_env=True`)
+      2. `[server].state_dir` in `agent-tunnel.toml` (supports `~` and repo-relative paths)
+      3. `<repo_root>/.state` fallback (dev/tests)
+    """
+    root = Path(repo_root).resolve() if repo_root else Path(__file__).resolve().parent.parent
+    if not ignore_env:
+        env_home = os.environ.get("AGENT_TUNNEL_HOME", "").strip()
+        if env_home:
+            return Path(env_home).expanduser().resolve()
+    srv = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
+    raw_state = str(srv.get("state_dir") or "").strip()
+    if raw_state:
+        resolved = _resolve_repo_path(raw_state, root)
+        if resolved is not None:
+            return resolved
+    return (root / ".state").resolve()
+
+
 def _discover_fallback_gguf(models_dir: Path) -> Path | None:
     if not models_dir.is_dir():
         return None
@@ -286,13 +313,27 @@ def resolve_llama_launch_spec(
             "profiles": available_profiles,
         }
 
-    bin_path = _resolve_repo_path(merged.get("bin") or ".state/bin/llama/llama-server", root)
+    state_dir = resolve_state_dir(cfg, repo_root=root)
+    raw_llama_bin = merged.get("bin")
+    if not raw_llama_bin:
+        bin_path = (state_dir / "bin" / "llama" / "llama-server").resolve()
+    else:
+        bin_path = _resolve_repo_path(raw_llama_bin, root)
+        if (
+            bin_path is not None
+            and not bin_path.is_file()
+            and str(raw_llama_bin).strip() == ".state/bin/llama/llama-server"
+            and (state_dir / "bin" / "llama" / "llama-server").is_file()
+        ):
+            bin_path = (state_dir / "bin" / "llama" / "llama-server").resolve()
     if bin_path is None:
         raise ValueError("Unable to resolve llama-server binary path")
 
     gguf_path = _resolve_repo_path(merged.get("gguf"), root)
     if gguf_path is None and not available_profiles:
-        gguf_path = _discover_fallback_gguf(root / ".state" / "models")
+        gguf_path = _discover_fallback_gguf(state_dir / "models") or _discover_fallback_gguf(
+            root / ".state" / "models"
+        )
 
     alias = str(merged.get("alias") or model_name or (gguf_path.stem if gguf_path else "local-llm")).strip()
     ngl = merged.get("ngl", 99)
@@ -424,8 +465,11 @@ def derive_gateway_base_url(hook: dict[str, Any]) -> str:
 _derive_gateway_base_url = derive_gateway_base_url
 
 
-def resolve_server_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+def resolve_server_settings(
+    cfg: dict[str, Any], *, repo_root: str | Path | None = None
+) -> dict[str, Any]:
     """Single canonical mapping from centralized `agent-tunnel.toml` to `Settings` field names."""
+    root = Path(repo_root).resolve() if repo_root else Path(__file__).resolve().parent.parent
     net = cfg.get("network") or {}
     srv = cfg.get("server") or {}
     llm = cfg.get("llm") or {}
@@ -449,6 +493,11 @@ def resolve_server_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     put("bind_host", srv.get("bind_host"))
     put("bind_port", srv.get("bind_port"))
     put("public_base_url", srv.get("public_url"))
+    raw_state_dir = str(srv.get("state_dir") or "").strip()
+    if raw_state_dir:
+        resolved_state = _resolve_repo_path(raw_state_dir, root)
+        if resolved_state is not None:
+            out["home_dir"] = str(resolved_state)
     if "require_tailscale_header" in srv:
         out["require_tailscale_header"] = bool(srv["require_tailscale_header"])
     if "dev_local_bypass" in srv:
@@ -514,6 +563,22 @@ def resolve_server_settings(cfg: dict[str, Any]) -> dict[str, Any]:
                 "llama_worker_reasoning_effort",
                 llm_profile.get("worker_reasoning_effort") or llm.get("worker_reasoning_effort"),
             )
+            if "vision" in llm_profile:
+                has_mmproj = _to_bool(llm_profile.get("vision"), False)
+            elif "vision" in llm:
+                has_mmproj = _to_bool(llm.get("vision"), False)
+            else:
+                mmproj_val = str(llm_profile.get("mmproj") or llm.get("mmproj") or "").strip()
+                if not mmproj_val and backend == "strata":
+                    strata_cfg_raw = llm_profile.get("strata_config") or llm_profile.get("strata_profile")
+                    strata_cfg_path = _resolve_repo_path(strata_cfg_raw, root) if strata_cfg_raw else None
+                    strata_doc = _read_strata_run_config(strata_cfg_path)
+                    strata_args = strata_doc.get("args") if isinstance(strata_doc.get("args"), list) else []
+                    mmproj_val = str(
+                        strata_doc.get("dsv41_mmproj") or _flag_value(strata_args, "--mmproj") or ""
+                    ).strip()
+                has_mmproj = bool(mmproj_val)
+            out["local_llm_vision"] = has_mmproj
         else:
             out["llama_server_url"] = ""
             out["llama_slot0_enabled"] = False
@@ -561,6 +626,23 @@ def resolve_server_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         put("gateway_token", gw_sec.get("token") or gw_sec.get("wake_token"))
         if str(gw_sec.get("ntfy_base_url") or "").strip():
             out["ntfy_base_url"] = str(gw_sec.get("ntfy_base_url")).strip()
+
+    stg = cfg.get("storage") if isinstance(cfg.get("storage"), dict) else {}
+    if stg:
+        stg_enabled = _to_bool(stg.get("enabled"), False)
+        stg_pub = str(stg.get("public_url") or "").strip().rstrip("/")
+        stg_lan = str(stg.get("lan_url") or "").strip().rstrip("/")
+        stg_secret = str(stg.get("secret") or "").strip()
+        if stg_enabled and (stg_pub or stg_lan):
+            out["storage_enabled"] = True
+            if stg_pub:
+                out["storage_public_url"] = stg_pub
+            if stg_lan:
+                out["storage_lan_url"] = stg_lan
+            if stg_secret:
+                out["storage_secret"] = stg_secret
+            put("storage_presign_ttl_sec", stg.get("presign_ttl_sec"))
+            put("storage_max_upload_mb", stg.get("max_upload_mb"))
 
     return out
 
@@ -619,6 +701,13 @@ def resolve_gateway_env(cfg: dict[str, Any]) -> dict[str, str]:
         except ValueError:
             ts_port = None
     ts_port = ts_port or 443
+    stg = cfg.get("storage") if isinstance(cfg.get("storage"), dict) else {}
+    stg_enabled = _to_bool(stg.get("enabled"), False)
+    stg_pub = str(stg.get("public_url") or "").strip().rstrip("/") if stg_enabled else ""
+    stg_lan = str(stg.get("lan_url") or "").strip().rstrip("/") if stg_enabled else ""
+    stg_secret = str(stg.get("secret") or "").strip() if stg_enabled else ""
+    stg_ttl = str(stg.get("presign_ttl_sec") or 3600)
+    stg_max_mb = str(stg.get("max_upload_mb") or 500)
 
     return {
         "WAKE_BIND_HOST": str(gw_sec.get("bind_host") or "127.0.0.1"),
@@ -640,6 +729,60 @@ def resolve_gateway_env(cfg: dict[str, Any]) -> dict[str, str]:
         "GATEWAY_PUBLIC_URL": gw_public,
         "GATEWAY_TOKEN": token,
         "GATEWAY_NTFY_BASE_URL": str(gw_sec.get("ntfy_base_url") or "").strip(),
+        "GATEWAY_STORAGE_PUBLIC_URL": stg_pub,
+        "GATEWAY_STORAGE_LAN_URL": stg_lan,
+        "GATEWAY_STORAGE_SECRET": stg_secret,
+        "GATEWAY_STORAGE_PRESIGN_TTL_SEC": stg_ttl,
+        "GATEWAY_STORAGE_MAX_UPLOAD_MB": stg_max_mb,
+    }
+
+
+def resolve_storage_env(cfg: dict[str, Any]) -> dict[str, str]:
+    """Flatten centralized config into `STORAGE_*` environment values for `storage/`."""
+    net = cfg.get("network") or {}
+    srv = cfg.get("server") or {}
+    gw_sec = _merged_gateway_section(cfg)
+    cli = cfg.get("client") or {}
+    stg = cfg.get("storage") if isinstance(cfg.get("storage"), dict) else {}
+
+    origins = _str_list(stg.get("allowed_origins"))
+    for raw_url in (
+        derive_gateway_base_url(gw_sec),
+        str(srv.get("public_url") or "").strip().rstrip("/"),
+        str(cli.get("public_url") or "").strip().rstrip("/"),
+    ):
+        if raw_url:
+            origins.append(raw_url)
+    origins = _dedupe(origins)
+
+    pub_url = str(stg.get("public_url") or "").strip().rstrip("/")
+    ts_port = stg.get("tailscale_port")
+    if not ts_port and pub_url:
+        from urllib.parse import urlparse
+
+        try:
+            ts_port = urlparse(pub_url).port
+        except ValueError:
+            ts_port = None
+    ts_port = ts_port or 8443
+
+    return {
+        "STORAGE_ENABLED": "true" if _to_bool(stg.get("enabled"), False) else "false",
+        "STORAGE_SSH_TARGET": str(stg.get("ssh_target") or "").strip(),
+        "STORAGE_BIND_HOST": str(stg.get("bind_host") or "127.0.0.1"),
+        "STORAGE_BIND_PORT": str(stg.get("bind_port") or 8788),
+        "STORAGE_TAILSCALE_PORT": str(ts_port),
+        "STORAGE_PUBLIC_URL": pub_url,
+        "STORAGE_LAN_URL": str(stg.get("lan_url") or "").strip().rstrip("/"),
+        "STORAGE_DATA_DIR": str(stg.get("data_dir") or "~/.local/state/agent-tunnel-storage"),
+        "STORAGE_SECRET": str(stg.get("secret") or "").strip(),
+        "STORAGE_ALLOWED_ORIGINS": ",".join(origins),
+        "STORAGE_ALLOWED_LOGINS": str(net.get("tailnet_login") or "").strip(),
+        "STORAGE_REQUIRE_TAILSCALE_HEADER": "false",
+        "STORAGE_PRESIGN_TTL_SEC": str(stg.get("presign_ttl_sec") or 3600),
+        "STORAGE_MAX_UPLOAD_MB": str(stg.get("max_upload_mb") or 500),
+        "STORAGE_MAX_DISK_GB": str(stg.get("max_disk_gb") or 100),
+        "STORAGE_ORPHAN_UPLOAD_TTL_HOURS": str(stg.get("orphan_upload_ttl_hours") or 24),
     }
 
 
@@ -667,6 +810,10 @@ def resolve_client_config(cfg: dict[str, Any]) -> dict[str, Any]:
         if gateway_enabled
         else (str(gw_sec.get("token") or gw_sec.get("wake_token") or "").strip() or None)
     )
+    stg = cfg.get("storage") if isinstance(cfg.get("storage"), dict) else {}
+    stg_enabled = _to_bool(stg.get("enabled"), False) and bool(
+        str(stg.get("public_url") or stg.get("lan_url") or "").strip()
+    )
     return {
         "server_url": server_url,
         "wake_url": wake_url or None,
@@ -675,6 +822,8 @@ def resolve_client_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "deploy_target": str(cli.get("deploy_target") or "").strip() or None,
         "gateway_enabled": gateway_enabled,
         "wake_on_app_open": bool(gw_sec.get("wake_on_app_open", False)),
+        "storage_enabled": stg_enabled,
+        "storage_max_upload_mb": int(stg.get("max_upload_mb") or 500) if stg_enabled else 500,
     }
 
 
@@ -690,13 +839,27 @@ def _dig(cfg: dict[str, Any], dotted: str) -> Any:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Centralized agent-tunnel TOML config loader")
     parser.add_argument("--config", default=None, help="Path to agent-tunnel.toml")
-    parser.add_argument("--component", choices=("server", "gateway", "hook", "client", "llama"), default=None)
+    parser.add_argument(
+        "--component",
+        choices=("server", "gateway", "hook", "storage", "client", "llama"),
+        default=None,
+    )
     parser.add_argument("--format", choices=("env", "shell", "json", "cmd"), default="json")
     parser.add_argument("--profile", default=None, help="Optional [llm.models.<profile>] override for --component llama")
     parser.add_argument("--get", default=None, help="Dotted key lookup (e.g. gateway.ssh_target)")
+    parser.add_argument(
+        "--state-dir",
+        action="store_true",
+        help="Print resolved state dir (AGENT_TUNNEL_HOME > [server].state_dir > <repo>/.state)",
+    )
     args = parser.parse_args(argv)
 
     cfg = load_central_config(args.config)
+    if args.state_dir:
+        cfg_path = discover_config_path(args.config)
+        repo_root = cfg_path.parent if cfg_path else Path(__file__).resolve().parent.parent
+        print(resolve_state_dir(cfg, repo_root=repo_root))
+        return 0
     if args.get:
         val = _dig(cfg, args.get)
         if val is None:
@@ -713,6 +876,8 @@ def main(argv: list[str] | None = None) -> int:
         data: dict[str, Any] = resolve_server_env(cfg)
     elif args.component in ("gateway", "hook"):
         data = resolve_gateway_env(cfg)
+    elif args.component == "storage":
+        data = resolve_storage_env(cfg)
     elif args.component == "client":
         data = resolve_client_config(cfg)
     elif args.component == "llama":

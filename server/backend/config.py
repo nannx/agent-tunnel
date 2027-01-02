@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SERVER_ROOT = Path(__file__).resolve().parent.parent
@@ -116,12 +116,14 @@ def _load_central_toml_defaults() -> dict[str, Any]:
         raw = load_central_config(cfg_path)
         if not isinstance(raw, dict) or not raw:
             return {}
-        out = resolve_server_settings(raw)
+        out = resolve_server_settings(raw, repo_root=cfg_path.parent)
     except Exception:
         return {}
 
     if isinstance(out.get("registered_repos"), list):
         out["registered_repos"] = [Path(str(p)) for p in out["registered_repos"] if str(p).strip()]
+    if out.get("home_dir"):
+        out["home_dir"] = Path(str(out["home_dir"]))
     if out.get("power_vram_tmpfs_path"):
         out["power_vram_tmpfs_path"] = Path(str(out["power_vram_tmpfs_path"]))
     return out
@@ -143,8 +145,11 @@ class Settings(BaseSettings):
     allowed_cors_origins: list[str] = Field(default_factory=list)
     dev_local_bypass: bool = False
 
-    # Centralized self-contained runtime root (defaults to <repo>/.state or <server>/.state)
-    home_dir: Path = Field(default_factory=lambda: PROJECT_ROOT / ".state")
+    # Centralized self-contained runtime root (AGENT_TUNNEL_HOME > [server].state_dir > <repo>/.state)
+    home_dir: Path = Field(
+        default_factory=lambda: PROJECT_ROOT / ".state",
+        validation_alias=AliasChoices("home_dir", "AGENT_TUNNEL_HOME", "AGENT_TUNNEL_HOME_DIR"),
+    )
     data_dir: Path | None = None
     runtime_dir: Path | None = None
     registered_repos: list[Path] = Field(default_factory=list)
@@ -233,6 +238,15 @@ class Settings(BaseSettings):
     gateway_token: str | None = None
     notification_public_base_url: str | None = None
 
+    # Dedicated 4th-tier media storage node (`storage/` Rust binary on Linux Surface Book)
+    storage_enabled: bool = False
+    storage_public_url: str = ""
+    storage_lan_url: str = ""
+    storage_secret: str = ""
+    storage_presign_ttl_sec: int = 3600
+    storage_max_upload_mb: int = 500
+    local_llm_vision: bool = False
+
     @classmethod
     def settings_customise_sources(
         cls,
@@ -267,6 +281,33 @@ class Settings(BaseSettings):
             self.client_dist_dir = (PROJECT_ROOT / "client" / "dist").resolve()
         else:
             self.client_dist_dir = self.client_dist_dir.expanduser().resolve()
+
+        # Prefer local CLI binaries inside the resolved state_dir (e.g. ~/.local/state/agent-tunnel/bin)
+        # when the configured value is a bare name, missing from disk, or still points to legacy <repo>/.state.
+        legacy_state = (PROJECT_ROOT / ".state").resolve()
+
+        def _prefer_state_bin(current: str, name: str, rel_candidates: list[str]) -> str:
+            cur = (current or "").strip()
+            cur_path = Path(cur).expanduser() if (cur and cur != name) else None
+            points_to_legacy = False
+            if cur_path is not None and root != legacy_state:
+                try:
+                    cur_path.resolve().relative_to(legacy_state)
+                    points_to_legacy = True
+                except ValueError:
+                    points_to_legacy = False
+            if cur_path is not None and cur_path.is_file() and not points_to_legacy:
+                return cur
+            for rel in rel_candidates:
+                cand = root / rel
+                if cand.is_file():
+                    return str(cand)
+            return cur or name
+
+        self.opencode_bin = _prefer_state_bin(self.opencode_bin, "opencode", ["bin/opencode"])
+        self.dsh_bin = _prefer_state_bin(
+            self.dsh_bin, "dsh", ["bin/dsh", "dsh/node_modules/.bin/dsh"]
+        )
         return self
 
     @property
@@ -322,10 +363,10 @@ class Settings(BaseSettings):
     def effective_slot0_visualize_enabled(self) -> bool:
         """Whether automatic post-turn Slot-0 HTML synthesis runs.
 
-        On single-slot Strata (`slot_isolation=False`), full Visualize HTML synthesis at
-        ~1-2 tok/s holds the sole GPU slot for minutes; default to False there while
-        keeping short Slot-0 helpers (titles, gate risk, decision chips) active and
-        letting agents update Visualize directly via `board_update_visualize`.
+        On single-slot Strata (`slot_isolation=False`), background Visualize HTML synthesis
+        would contend with interactive worker turns on the single slot; default to False
+        there while keeping short Slot-0 helpers (titles, gate risk, decision chips) active
+        and letting agents update Visualize directly via `board_update_visualize`.
         """
         if self.llama_slot0_visualize_enabled is not None:
             return bool(self.llama_slot0_visualize_enabled)
@@ -375,6 +416,18 @@ class Settings(BaseSettings):
         return self.effective_data_dir / "scratch"
 
     @property
+    def storage_admin_url(self) -> str:
+        return (self.storage_lan_url or self.storage_public_url or "").strip().rstrip("/")
+
+    @property
+    def storage_configured(self) -> bool:
+        return bool(self.storage_enabled and self.storage_admin_url and self.storage_secret.strip())
+
+    @property
+    def media_dir(self) -> Path:
+        return self.effective_data_dir / "files"
+
+    @property
     def artifacts_dir(self) -> Path:
         return self.effective_data_dir / "artifacts"
 
@@ -392,5 +445,6 @@ class Settings(BaseSettings):
         self.worktrees_dir.mkdir(parents=True, exist_ok=True)
         self.scratch_dir.mkdir(parents=True, exist_ok=True)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        self.media_dir.mkdir(parents=True, exist_ok=True)
         self.visualizations_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)

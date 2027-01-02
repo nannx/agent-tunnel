@@ -9,7 +9,15 @@ set -Eeuo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
-STATE_DIR="${AGENT_TUNNEL_HOME:-$REPO_ROOT/.state}"
+CONFIG_FILE="${AGENT_TUNNEL_CONFIG:-$REPO_ROOT/agent-tunnel.toml}"
+if [[ -n "${AGENT_TUNNEL_HOME:-}" ]]; then
+  STATE_DIR="${AGENT_TUNNEL_HOME/#\~/$HOME}"
+elif [[ -f "$CONFIG_FILE" && -f "$REPO_ROOT/config/loader.py" ]]; then
+  STATE_DIR="$(python3 "$REPO_ROOT/config/loader.py" --config "$CONFIG_FILE" --state-dir 2>/dev/null || echo "$REPO_ROOT/.state")"
+else
+  STATE_DIR="$REPO_ROOT/.state"
+fi
+STATE_DIR="${STATE_DIR:-$REPO_ROOT/.state}"
 MANIFEST_PATH="$STATE_DIR/install-manifest.json"
 UNIT_NAME="agent-tunnel.service"
 NTFY_UNIT_NAME="agent-tunnel-ntfy.service"
@@ -197,8 +205,16 @@ EOF
 
   # Step 1: Python dependencies (localized inside <REPO_ROOT>/.venv)
   if [[ "$skip_deps" -eq 0 ]]; then
-    log "Syncing Python environment in $REPO_ROOT/.venv ..."
-    uv --directory "$REPO_ROOT" sync --extra dev
+    log "Syncing Python environment in $REPO_ROOT/.venv (core + dev + imaging) ..."
+    uv --directory "$REPO_ROOT" sync --extra dev --extra imaging
+  fi
+
+  # Advisory check for optional media preprocessing tools (video storyboards & PDF thumbnails)
+  local missing_media_tools=()
+  command -v ffmpeg >/dev/null 2>&1 || missing_media_tools+=(ffmpeg)
+  command -v pdftoppm >/dev/null 2>&1 || missing_media_tools+=(poppler-utils)
+  if [[ "${#missing_media_tools[@]}" -gt 0 ]]; then
+    warn "Optional media tools not found (${missing_media_tools[*]}). For video/PDF previews, install via: sudo apt install ${missing_media_tools[*]}"
   fi
 
   if [[ "${AGENT_TUNNEL_INSTALL_FAIL_AT:-}" == "after_deps" ]]; then
@@ -309,7 +325,7 @@ EOF
   # (supports both Strata and llama.cpp backends via scripts/llama-server-launch.py)
   local rendered_llm_unit=""
   local has_local_llm_backend=0
-  if [[ -x "$STATE_DIR/bin/llama/llama-server" && -d "$STATE_DIR/models" ]]; then
+  if [[ -x "$STATE_DIR/bin/llama/llama-server" ]]; then
     has_local_llm_backend=1
   elif command -v strata >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/strata" ]]; then
     has_local_llm_backend=1
@@ -359,6 +375,9 @@ EOF
       installed_llama_link="$systemd_dir/$LLM_UNIT_NAME"
       atomic_symlink "$rendered_llm_unit" "$installed_llama_link"
       push_rollback "safe_unlink_owned_symlink '$installed_llama_link'"
+    elif [[ -L "$systemd_dir/$LLM_UNIT_NAME" ]] && unit_belongs_to_state "$systemd_dir" "$LLM_UNIT_NAME"; then
+      # Preserve existing managed LLM unit symlink in install-manifest.json on server-only re-installs
+      installed_llama_link="$systemd_dir/$LLM_UNIT_NAME"
     fi
     if should_use_systemctl "$systemd_dir" "$no_systemctl"; then
       systemctl --user daemon-reload >/dev/null 2>&1 || true
@@ -477,7 +496,7 @@ cmd_uninstall() {
       -h|--help)
         cat <<'EOF'
 Usage: ./uninstall.sh [OPTIONS]
-  --purge        Also remove .venv, gateway/rust/target, client/node_modules, client/dist, and .pytest_cache (leaves clean source)
+  --purge        Also remove .venv, gateway/rust/target, storage/target, client/node_modules, client/dist, and .pytest_cache (leaves clean source)
   --purge-repo   Remove everything including the repository directory itself
   --systemd-dir  Override systemd user unit dir
   --bin-dir      Override CLI shim dir
@@ -545,8 +564,8 @@ EOF
 
   # 5. Optional --purge: strip virtualenvs & build artifacts back to clean source tree
   if [[ "$purge_build_artifacts" -eq 1 ]]; then
-    log "Purging build artifacts (.venv, gateway/rust/target, client/node_modules, client/dist, .pytest_cache, *.tsbuildinfo)..."
-    rm -rf "$REPO_ROOT/.venv" "$REPO_ROOT/server/.venv" "$REPO_ROOT/gateway/rust/target" "$REPO_ROOT/client/node_modules" "$REPO_ROOT/client/dist" "$REPO_ROOT/.pytest_cache"
+    log "Purging build artifacts (.venv, gateway/rust/target, storage/target, client/node_modules, client/dist, .pytest_cache, *.tsbuildinfo)..."
+    rm -rf "$REPO_ROOT/.venv" "$REPO_ROOT/server/.venv" "$REPO_ROOT/gateway/rust/target" "$REPO_ROOT/storage/target" "$REPO_ROOT/client/node_modules" "$REPO_ROOT/client/dist" "$REPO_ROOT/.pytest_cache"
     rm -f "$REPO_ROOT/client/"*.tsbuildinfo
     find "$REPO_ROOT/server" "$REPO_ROOT/gateway" "$REPO_ROOT/config" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
   fi
@@ -617,25 +636,33 @@ cmd_deploy() {
   case "$target" in
     server)       exec "$REPO_ROOT/server/deploy.sh" "$@" ;;
     gateway|hook) exec "$REPO_ROOT/gateway/deploy.sh" "$@" ;;
+    storage)      exec "$REPO_ROOT/storage/deploy.sh" "$@" ;;
     client)       exec "$REPO_ROOT/client/deploy.sh" "$@" ;;
     all)
       "$REPO_ROOT/client/deploy.sh"
       "$REPO_ROOT/server/deploy.sh" --skip-deps "$@"
       local gw_enabled="true"
+      local stg_enabled="false"
       if [[ -f "$REPO_ROOT/agent-tunnel.toml" && -f "$REPO_ROOT/config/loader.py" ]]; then
         gw_enabled="$(python3 "$REPO_ROOT/config/loader.py" --config "$REPO_ROOT/agent-tunnel.toml" --get gateway.enabled 2>/dev/null || true)"
         if [[ -z "$gw_enabled" ]]; then
           gw_enabled="$(python3 "$REPO_ROOT/config/loader.py" --config "$REPO_ROOT/agent-tunnel.toml" --get hook.enabled 2>/dev/null || echo true)"
         fi
+        stg_enabled="$(python3 "$REPO_ROOT/config/loader.py" --config "$REPO_ROOT/agent-tunnel.toml" --get storage.enabled 2>/dev/null || echo false)"
       fi
       if [[ "${gw_enabled,,}" != "false" && "$gw_enabled" != "0" ]]; then
         "$REPO_ROOT/gateway/deploy.sh"
       else
         log "Skipping gateway/ deployment ([gateway].enabled = false)"
       fi
+      if [[ "${stg_enabled,,}" == "true" || "$stg_enabled" == "1" ]]; then
+        "$REPO_ROOT/storage/deploy.sh"
+      else
+        log "Skipping storage/ deployment ([storage].enabled = false)"
+      fi
       ;;
     *)
-      err "Unknown deploy target: $target (expected: server | gateway | client | all)"
+      err "Unknown deploy target: $target (expected: server | gateway | storage | client | all)"
       return 2
       ;;
   esac
@@ -664,6 +691,7 @@ models = llm.get("models") if isinstance(llm.get("models"), dict) else {}
 
 live_alias = None
 live_service = None
+live_notes = []
 base_url = str(llm.get("base_url") or "http://127.0.0.1:8090/v1").rstrip("/")
 root_url = base_url[:-3] if base_url.endswith("/v1") else base_url
 try:
@@ -677,10 +705,31 @@ try:
         live_service = h.get("service")
         if not live_alias and h.get("model"):
             live_alias = h.get("model")
+        if h.get("loaded") is False:
+            live_notes.append("standby")
+except Exception:
+    pass
+try:
+    with urllib.request.urlopen(root_url + "/v1/status", timeout=2) as r:
+        st = json.loads(r.read().decode())
+        if isinstance(st, dict):
+            if not live_service and st.get("service"):
+                live_service = st.get("service")
+            vis = st.get("vision") if isinstance(st.get("vision"), dict) else {}
+            if vis.get("enabled") and vis.get("available"):
+                live_notes.append("vision")
+            timings = st.get("last_timings") if isinstance(st.get("last_timings"), dict) else {}
+            tps = timings.get("predicted_per_second")
+            if isinstance(tps, (int, float)) and tps > 0:
+                live_notes.append(f"{float(tps):.1f} tok/s")
+            gpu = (st.get("machine") or {}).get("gpu") if isinstance(st.get("machine"), dict) else None
+            if isinstance(gpu, dict) and gpu.get("used_mib") and gpu.get("total_mib"):
+                live_notes.append(f"GPU {float(gpu['used_mib'])/1024:.1f}/{float(gpu['total_mib'])/1024:.0f} GiB")
 except Exception:
     pass
 
-live_label = f"{live_alias} ({live_service})" if (live_alias and live_service) else (live_alias or "(offline)")
+meta_bits = ([live_service] if live_service else []) + live_notes
+live_label = f"{live_alias} ({', '.join(meta_bits)})" if (live_alias and meta_bits) else (live_alias or "(offline)")
 print(f"Config file : {cfg_path}")
 print(f"Configured  : {active or '(unset)'}")
 print(f"Live server : {live_label}")
@@ -845,30 +894,296 @@ EOF
   esac
 }
 
+cmd_setup_browser_mcp() {
+  local target_dir="$STATE_DIR/playwright-mcp"
+  local npm_bin=""
+  # Prefer Node 24+ from nvm if available, else system npm
+  local nvm_base="${NVM_DIR:-$HOME/.nvm}/versions/node"
+  if [[ -d "$nvm_base" ]]; then
+    local cand
+    for cand in $(ls -1v "$nvm_base" 2>/dev/null | tac); do
+      if [[ -x "$nvm_base/$cand/bin/npm" ]]; then
+        export PATH="$nvm_base/$cand/bin:$PATH"
+        npm_bin="$nvm_base/$cand/bin/npm"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$npm_bin" ]]; then
+    npm_bin="$(command -v npm || true)"
+  fi
+  [[ -n "$npm_bin" ]] || { err "npm not found (install Node.js 20+ first)"; return 1; }
+
+  log "Installing @playwright/mcp into $target_dir ..."
+  mkdir -p "$target_dir"
+  if [[ ! -f "$target_dir/package.json" ]]; then
+    printf '{\n  "name": "agent-tunnel-playwright-mcp",\n  "private": true\n}\n' > "$target_dir/package.json"
+  fi
+  "$npm_bin" --prefix "$target_dir" install --no-audit --no-fund @playwright/mcp
+  local cli_js="$target_dir/node_modules/@playwright/mcp/cli.js"
+  if [[ ! -f "$cli_js" ]]; then
+    err "Install finished but $cli_js was not found"
+    return 1
+  fi
+  log "Playwright MCP ready: $cli_js"
+  if ! command -v google-chrome-stable >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+    warn "No system Chrome/Chromium binary found on PATH. Install Chrome/Chromium or run 'npx playwright install chrome'."
+  fi
+}
+
+cmd_doctor() {
+  local cfg_file="${AGENT_TUNNEL_CONFIG:-$REPO_ROOT/agent-tunnel.toml}"
+  local py_bin="$REPO_ROOT/.venv/bin/python"
+  [[ -x "$py_bin" ]] || py_bin="python3"
+  PYTHONPATH="$REPO_ROOT:$REPO_ROOT/server" "$py_bin" - "$cfg_file" "$REPO_ROOT" "$STATE_DIR" <<'PY'
+import json, os, pathlib, shutil, subprocess, sys, urllib.request
+from config.loader import load_central_config, resolve_llama_launch_spec, resolve_server_settings
+
+cfg_path = pathlib.Path(sys.argv[1])
+repo_root = pathlib.Path(sys.argv[2])
+state_dir = pathlib.Path(sys.argv[3])
+
+fails = 0
+warns = 0
+
+def ok(msg: str) -> None:
+    print(f"  [OK]   {msg}")
+
+def warn(msg: str) -> None:
+    global warns
+    warns += 1
+    print(f"  [WARN] {msg}")
+
+def fail(msg: str) -> None:
+    global fails
+    fails += 1
+    print(f"  [FAIL] {msg}")
+
+def info(msg: str) -> None:
+    print(f"  [INFO] {msg}")
+
+def fetch_json(url: str, timeout: float = 2.5, headers: dict | None = None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, json.loads(r.read().decode("utf-8", errors="replace"))
+
+def unit_state(unit: str, user: bool = True) -> str:
+    cmd = ["systemctl"] + (["--user"] if user else []) + ["is-active", unit]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        return (p.stdout or p.stderr or "unknown").strip()
+    except Exception:
+        return "unavailable"
+
+print("=== agent-tunnel 4-Tier Health & Monitoring Check ===")
+print(f"Repo  : {repo_root}")
+print(f"State : {state_dir}")
+if cfg_path.is_file():
+    ok(f"Config loaded: {cfg_path}")
+    cfg = load_central_config(cfg_path, start_dir=repo_root)
+    srv_settings = resolve_server_settings(cfg, repo_root=cfg_path.parent)
+else:
+    warn(f"Config not found at {cfg_path} (copy agent-tunnel.example.toml -> agent-tunnel.toml)")
+    cfg = {}
+    srv_settings = {}
+
+# 1. Desktop Server
+print("\n[1/6] Desktop Orchestrator (server/)")
+srv_unit = unit_state("agent-tunnel.service", user=True)
+bind_host = str(srv_settings.get("bind_host") or "127.0.0.1")
+bind_port = int(srv_settings.get("bind_port") or 8443)
+probe_host = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "") else bind_host
+try:
+    _, h = fetch_json(f"http://{probe_host}:{bind_port}/api/v1/health")
+    ok(
+        f"server live on {probe_host}:{bind_port} (systemd={srv_unit}, sessions={h.get('active_sessions')}, "
+        f"seq={h.get('latest_seq')}, sleep_inhibited={h.get('sleep_inhibited')})"
+    )
+except Exception as exc:
+    fail(f"server unreachable at http://{probe_host}:{bind_port}/api/v1/health (systemd={srv_unit}): {exc}")
+
+# 2. Local GPU LLM
+print("\n[2/6] Local GPU LLM (Strata / llama.cpp)")
+llm = cfg.get("llm") if isinstance(cfg.get("llm"), dict) else {}
+if not llm.get("enabled", False) or not str(llm.get("base_url") or "").strip():
+    info("Local/external LLM disabled in [llm] (running cloud-only mode)")
+else:
+    llm_unit = unit_state("agent-tunnel-llm.service", user=True)
+    base_url = str(llm.get("base_url")).rstrip("/")
+    root_url = base_url[:-3] if base_url.endswith("/v1") else base_url
+    api_key = str(llm.get("api_key") or "").strip()
+    hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    vision_cfg = bool(srv_settings.get("local_llm_vision", False))
+    try:
+        spec = resolve_llama_launch_spec(cfg, repo_root=repo_root)
+        info(f"Configured profile='{spec['model']}' backend='{spec['backend']}' local_llm_vision={vision_cfg}")
+    except Exception as exc:
+        warn(f"LLM profile resolution warning: {exc}")
+    try:
+        _, lh = fetch_json(f"{root_url}/health", headers=hdrs)
+        bits = [f"systemd={llm_unit}", f"service={lh.get('service') or 'llama'}"]
+        if isinstance(lh.get("loaded"), bool):
+            bits.append("loaded" if lh["loaded"] else "standby")
+        try:
+            _, st = fetch_json(f"{root_url}/v1/status", headers=hdrs)
+            if isinstance(st, dict):
+                vis = st.get("vision") if isinstance(st.get("vision"), dict) else {}
+                if vis.get("enabled") and vis.get("available"):
+                    bits.append("vision=ready")
+                timings = st.get("last_timings") if isinstance(st.get("last_timings"), dict) else {}
+                if timings.get("predicted_per_second"):
+                    bits.append(f"decode={float(timings['predicted_per_second']):.1f} tok/s")
+                if timings.get("prompt_per_second"):
+                    bits.append(f"prefill={float(timings['prompt_per_second']):.1f} tok/s")
+                gpu = (st.get("machine") or {}).get("gpu") if isinstance(st.get("machine"), dict) else None
+                if isinstance(gpu, dict) and gpu.get("used_mib") and gpu.get("total_mib"):
+                    bits.append(
+                        f"GPU={float(gpu['used_mib'])/1024:.1f}/{float(gpu['total_mib'])/1024:.0f} GiB "
+                        f"{gpu.get('temp_c', '?')}C"
+                    )
+        except Exception:
+            pass
+        ok(f"LLM online at {root_url} ({', '.join(bits)})")
+    except Exception as exc:
+        fail(f"LLM unreachable at {root_url}/health (systemd={llm_unit}): {exc}")
+
+# 3. 24/7 Edge Gateway
+print("\n[3/6] 24/7 Edge Staging Gateway (gateway/)")
+gw = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
+if not gw.get("enabled", False):
+    info("Gateway tier disabled ([gateway].enabled = false)")
+else:
+    gw_url = str(gw.get("public_url") or "").strip().rstrip("/")
+    gw_rt = str(gw.get("runtime") or "python")
+    if not gw_url:
+        warn("Gateway enabled but [gateway].public_url is empty")
+    else:
+        try:
+            _, gh = fetch_json(f"{gw_url}/api/v1/health", timeout=4.0)
+            ok(f"Gateway live at {gw_url} (configured_runtime={gw_rt}, status={gh.get('status') or 'ok'})")
+        except Exception as exc:
+            fail(f"Gateway unreachable at {gw_url}/api/v1/health: {exc}")
+
+# 4. Media Storage Tier
+print("\n[4/6] Media & File Storage Tier (storage/)")
+stg = cfg.get("storage") if isinstance(cfg.get("storage"), dict) else {}
+if not stg.get("enabled", False):
+    info("Storage tier disabled ([storage].enabled = false; using local server media fallback)")
+else:
+    stg_url = str(stg.get("lan_url") or stg.get("public_url") or "").strip().rstrip("/")
+    if not stg_url:
+        warn("Storage enabled but neither [storage].lan_url nor public_url is set")
+    else:
+        try:
+            _, sh = fetch_json(f"{stg_url}/healthz", timeout=3.0)
+            used_mb = float(sh.get("disk_used_bytes") or 0) / (1024.0 * 1024.0)
+            max_gb = float(sh.get("max_disk_bytes") or 0) / (1024.0 ** 3)
+            sess_n = sh.get("sessions_count")
+            disk_str = f"{used_mb:.1f} MiB / {max_gb:.0f} GiB" if max_gb > 0 else f"{used_mb:.1f} MiB"
+            ok(
+                f"Storage live at {stg_url} (status={sh.get('status') or 'ok'}, "
+                f"disk={disk_str}, sessions={sess_n}, public={stg.get('public_url') or 'unset'})"
+            )
+        except Exception as exc:
+            fail(f"Storage unreachable at {stg_url}/healthz: {exc}")
+
+# 5. Agent CLIs & Media Toolchain
+print("\n[5/6] Agent CLIs, Browser MCP & Media Toolchain")
+for label, cfg_key, default_bin in (
+    ("Antigravity (agy)", "agy_bin", "agy"),
+    ("Codex", "codex_bin", "codex"),
+    ("DeepSeek Harness (dsh)", "dsh_bin", "dsh"),
+    ("OpenCode", "opencode_bin", "opencode"),
+):
+    raw = str(srv_settings.get(cfg_key) or default_bin)
+    resolved = raw if (pathlib.Path(raw).is_file() and os.access(raw, os.X_OK)) else shutil.which(raw)
+    if resolved:
+        ok(f"{label}: {resolved}")
+    else:
+        info(f"{label}: not installed ({raw})")
+
+pw_cli = state_dir / "playwright-mcp" / "node_modules" / "@playwright" / "mcp" / "cli.js"
+if pw_cli.is_file():
+    ok(f"Playwright Browser MCP (@deepseek): {pw_cli}")
+else:
+    info("Playwright Browser MCP: not installed (optional; run 'agent-tunnel setup-browser-mcp')")
+
+for tool, pkg in (("ffmpeg", "ffmpeg"), ("pdftoppm", "poppler-utils")):
+    found = shutil.which(tool)
+    if found:
+        ok(f"Media tool {tool}: {found}")
+    else:
+        warn(f"Media tool {tool} missing (install via: sudo apt install {pkg})")
+try:
+    import PIL  # type: ignore[import-not-found]
+    ok(f"Python Pillow: {PIL.__version__}")
+except Exception:
+    warn("Python Pillow not installed in venv (run 'uv sync --extra imaging' or './install.sh')")
+
+# 6. Sleep/Wake Host Readiness
+print("\n[6/6] Sleep/Wake & Pre-Sleep Safeguards")
+pwr = (cfg.get("server") or {}).get("power") if isinstance(cfg.get("server"), dict) else {}
+tmpfs = str((pwr or {}).get("vram_tmpfs_path") or "/run/nvidia-vram")
+if pathlib.Path(tmpfs).is_dir():
+    ok(f"VRAM tmpfs directory present: {tmpfs}")
+else:
+    info(f"VRAM tmpfs not mounted at {tmpfs} (run 'sudo ./server/scripts/enable_sleep_wake.sh' if using S3 sleep)")
+def unit_enabled(unit: str, user: bool = False) -> str:
+    cmd = ["systemctl"] + (["--user"] if user else []) + ["is-enabled", unit]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        return (p.stdout or p.stderr or "unknown").strip()
+    except Exception:
+        return "unavailable"
+
+presleep = unit_enabled("agent-tunnel-strata-presleep.service", user=False)
+wol_svc = unit_enabled("agent-tunnel-wol.service", user=False)
+info(f"System sleep/wake units: strata-presleep={presleep}, wol={wol_svc}")
+
+print(f"\nSummary: {fails} failure(s), {warns} warning(s)")
+sys.exit(1 if fails else 0)
+PY
+}
+
 cmd_main() {
   local subcmd="${1:-help}"
   shift || true
   case "$subcmd" in
-    install)   cmd_install "$@" ;;
-    uninstall) cmd_uninstall "$@" ;;
-    deploy)    cmd_deploy "$@" ;;
-    llm)       cmd_llm "$@" ;;
-    audit)     cmd_audit "$@" ;;
-    start)     systemctl --user start "$UNIT_NAME" ;;
-    stop)      systemctl --user stop "$UNIT_NAME" ;;
-    restart)   systemctl --user restart "$UNIT_NAME" ;;
-    status)    systemctl --user status "$UNIT_NAME" --no-pager || cmd_audit ;;
-    logs)      journalctl --user -u "$UNIT_NAME" -f ;;
+    install)           cmd_install "$@" ;;
+    uninstall)         cmd_uninstall "$@" ;;
+    deploy)            cmd_deploy "$@" ;;
+    llm)               cmd_llm "$@" ;;
+    doctor|monitor)    cmd_doctor "$@" ;;
+    setup-browser-mcp) cmd_setup_browser_mcp "$@" ;;
+    migrate-state)     python3 "$REPO_ROOT/scripts/migrate-state.py" "$@" ;;
+    audit)             cmd_audit "$@" ;;
+    start)             systemctl --user start "$UNIT_NAME" ;;
+    stop)              systemctl --user stop "$UNIT_NAME" ;;
+    restart)           systemctl --user restart "$UNIT_NAME" ;;
+    status)
+      systemctl --user status "$UNIT_NAME" --no-pager || cmd_audit
+      if [[ -L "$DEFAULT_SYSTEMD_DIR/$LLM_UNIT_NAME" ]]; then
+        echo ""
+        systemctl --user status "$LLM_UNIT_NAME" --no-pager || true
+      fi
+      echo ""
+      log "Tip: run 'agent-tunnel doctor' for full 4-tier health, LLM tok/s, Vision & toolchain monitoring."
+      ;;
+    logs)              journalctl --user -u "$UNIT_NAME" -f ;;
     *)
       cat <<'EOF'
 agent-tunnel centralized controller
 
 Commands:
-  install [opts]         Atomically install deps, build client, link systemd & CLI shim
+  install [opts]         Atomically install deps (incl. imaging), build client, link systemd & CLI shim
   uninstall [opts]       Atomically stop service, prune Git worktrees, remove symlinks & .state/
-  deploy [server|gateway|client|all]  Deploy individual component(s) using centralized agent-tunnel.toml
+  deploy [server|gateway|storage|client|all]
+                         Deploy individual component(s) using centralized agent-tunnel.toml
   llm [list|use|cmd|start|stop|restart|status|logs]
-                         Manage and swap config-driven local GPU models
+                         Manage and swap config-driven local GPU models (Strata / llama.cpp)
+  doctor | monitor       Run live 4-tier health check (server, LLM tok/s/vision, gateway, storage, tools)
+  setup-browser-mcp      Install optional local @playwright/mcp headless browser for @deepseek
+  migrate-state [opts]   Safely migrate mutable state from <repo>/.state to XDG (~/.local/state/agent-tunnel)
   audit                  Report exact centralized state & external symlink footprint
   start|stop|restart|status|logs Control server systemd user service
 EOF
