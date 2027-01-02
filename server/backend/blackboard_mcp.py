@@ -331,6 +331,7 @@ def build_mcp_tools_spec(
 
 
 MCP_TOOLS_SPEC: list[dict[str, Any]] = build_mcp_tools_spec()
+SESSION_BOARD_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in MCP_TOOLS_SPEC)
 
 
 class ScopedBlackboardMCP:
@@ -359,6 +360,22 @@ class ScopedBlackboardMCP:
         self.on_schedule_wakeup = on_schedule_wakeup
         self.on_list_schedules = on_list_schedules
         self.on_cancel_schedule = on_cancel_schedule
+        self._tool_handlers: dict[
+            str, Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
+        ] = {
+            "board_read_state": self._tool_read_state,
+            "board_post_message": self._tool_post_message,
+            "board_reserve_paths": self._tool_reserve_paths,
+            "board_release_paths": self._tool_release_paths,
+            "board_publish_artifact": self._tool_publish_artifact,
+            "board_invoke_subagent": self._tool_invoke_subagent,
+            "board_steer_peer": self._tool_steer_peer,
+            "board_update_visualize": self._tool_update_visualize,
+            "board_read_visualize": self._tool_read_visualize,
+            "board_schedule_wakeup": self._tool_schedule_wakeup,
+            "board_list_schedules": self._tool_list_schedules,
+            "board_cancel_schedule": self._tool_cancel_schedule,
+        }
         self.router = APIRouter()
         self.router.add_api_route(
             "/mcp/sessions/{session_id}",
@@ -460,223 +477,228 @@ class ScopedBlackboardMCP:
     async def dispatch_tool(
         self, session_id: str, tool_name: str, args: dict[str, Any]
     ) -> dict[str, Any]:
-        if tool_name == "board_read_state":
-            session = await self.store.get_session(session_id)
-            agents = await self.store.list_agents(session_id)
-            leases = await self.store.list_leases(session_id)
-            items = await self.store.list_blackboard_items(
-                session_id, limit=int(args.get("limit", 30))
-            )
-            pending_schedules = await self.store.list_scheduled_events(session_id, only_pending=True)
-            now_dt = datetime.now(timezone.utc).astimezone()
-            return {
-                "now_local": now_dt.isoformat(timespec="seconds"),
-                "timezone": str(now_dt.tzinfo),
-                "session": session.model_dump() if session else None,
-                "agents": [
-                    {
-                        "id": a.id,
-                        "provider": a.provider,
-                        "role": a.role,
-                        "state": a.state,
-                        "worktree_path": a.worktree_path,
-                        "activity": a.current_activity,
-                    }
-                    for a in agents
-                ],
-                "path_leases": [l.model_dump() for l in leases],
-                "pending_schedules": [s.model_dump() for s in pending_schedules],
-                "items": [i.model_dump() for i in items],
-            }
+        handler = self._tool_handlers.get(tool_name)
+        if handler is None:
+            raise ValueError(f"Unknown MCP blackboard tool: {tool_name}")
+        return await handler(session_id, args)
 
-        if tool_name == "board_post_message":
-            item = await self.store.add_blackboard_item(
+    async def _tool_read_state(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        session = await self.store.get_session(session_id)
+        agents = await self.store.list_agents(session_id)
+        leases = await self.store.list_leases(session_id)
+        items = await self.store.list_blackboard_items(
+            session_id, limit=int(args.get("limit", 30))
+        )
+        pending_schedules = await self.store.list_scheduled_events(session_id, only_pending=True)
+        now_dt = datetime.now(timezone.utc).astimezone()
+        return {
+            "now_local": now_dt.isoformat(timespec="seconds"),
+            "timezone": str(now_dt.tzinfo),
+            "session": session.model_dump() if session else None,
+            "agents": [
+                {
+                    "id": a.id,
+                    "provider": a.provider,
+                    "role": a.role,
+                    "state": a.state,
+                    "worktree_path": a.worktree_path,
+                    "activity": a.current_activity,
+                }
+                for a in agents
+            ],
+            "path_leases": [l.model_dump() for l in leases],
+            "pending_schedules": [s.model_dump() for s in pending_schedules],
+            "items": [i.model_dump() for i in items],
+        }
+
+    async def _tool_post_message(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        item = await self.store.add_blackboard_item(
+            BlackboardItem(
+                session_id=session_id,
+                sender=str(args.get("sender") or "agent"),
+                item_type=args.get("item_type", "message"),
+                summary=str(args["summary"]),
+            )
+        )
+        await self._emit_board_event(session_id, item)
+        return {"ok": True, "item": item.model_dump()}
+
+    async def _tool_reserve_paths(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        agent_id = str(args["agent_id"])
+        globs = [str(g) for g in args.get("globs", [])]
+        granted, conflicts = await self.store.reserve_paths(session_id, agent_id, globs)
+        await self.store.append_event(
+            session_id,
+            "board_event",
+            agent_id=agent_id,
+            raw_payload={
+                "action": "reserve_paths",
+                "granted": granted,
+                "conflicts": conflicts,
+            },
+        )
+        return {"granted": granted, "conflicts": conflicts}
+
+    async def _tool_release_paths(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        agent_id = str(args["agent_id"])
+        globs = args.get("globs")
+        removed = await self.store.release_paths(session_id, agent_id, globs)
+        return {"released_count": removed}
+
+    async def _tool_publish_artifact(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        sender = str(args.get("sender") or "agent")
+        name = str(args["name"])
+        summary = str(args["summary"])
+        rel_path = str(args["relative_path"])
+        item = await self.store.add_blackboard_item(
+            BlackboardItem(
+                session_id=session_id,
+                sender=sender,
+                item_type="artifact",
+                summary=f"[{name}] {summary}",
+                artifact_path=rel_path,
+            )
+        )
+        await self._emit_board_event(session_id, item)
+        return {"ok": True, "artifact": item.model_dump()}
+
+    async def _tool_invoke_subagent(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.on_invoke_subagent is None:
+            raise RuntimeError("Subagent delegation is not enabled on this server")
+        caller = str(args.get("caller") or "agent")
+        default_local = self.settings.effective_local_provider if self.settings else "opencode"
+        provider = str(args.get("provider") or default_local)
+        prompt = str(args["prompt"])
+        agent_id = str(args["agent_id"]) if args.get("agent_id") else None
+        role = str(args.get("role") or "subagent")
+        worktree_mode = str(args.get("worktree_mode") or "session_main")
+        wait = bool(args.get("wait", True))
+        default_timeout = 600 if provider == "dsh" else 180
+        timeout_sec = float(args.get("timeout_sec", default_timeout))
+
+        notice = await self.store.add_blackboard_item(
+            BlackboardItem(
+                session_id=session_id,
+                sender=caller,
+                item_type="message",
+                summary=f"Delegated to @{agent_id or provider} ({provider}): {prompt[:240]}",
+            )
+        )
+        await self._emit_board_event(session_id, notice)
+
+        result = await self.on_invoke_subagent(
+            session_id,
+            caller=caller,
+            provider=provider,
+            prompt=prompt,
+            agent_id=agent_id,
+            role=role,
+            worktree_mode=worktree_mode,
+            wait=wait,
+            timeout_sec=timeout_sec,
+        )
+        if wait and result.get("response"):
+            done_item = await self.store.add_blackboard_item(
                 BlackboardItem(
                     session_id=session_id,
-                    sender=str(args.get("sender") or "agent"),
-                    item_type=args.get("item_type", "message"),
-                    summary=str(args["summary"]),
-                )
-            )
-            await self._emit_board_event(session_id, item)
-            return {"ok": True, "item": item.model_dump()}
-
-        if tool_name == "board_reserve_paths":
-            agent_id = str(args["agent_id"])
-            globs = [str(g) for g in args.get("globs", [])]
-            granted, conflicts = await self.store.reserve_paths(session_id, agent_id, globs)
-            await self.store.append_event(
-                session_id,
-                "board_event",
-                agent_id=agent_id,
-                raw_payload={
-                    "action": "reserve_paths",
-                    "granted": granted,
-                    "conflicts": conflicts,
-                },
-            )
-            return {"granted": granted, "conflicts": conflicts}
-
-        if tool_name == "board_release_paths":
-            agent_id = str(args["agent_id"])
-            globs = args.get("globs")
-            removed = await self.store.release_paths(session_id, agent_id, globs)
-            return {"released_count": removed}
-
-        if tool_name == "board_publish_artifact":
-            sender = str(args.get("sender") or "agent")
-            name = str(args["name"])
-            summary = str(args["summary"])
-            rel_path = str(args["relative_path"])
-            item = await self.store.add_blackboard_item(
-                BlackboardItem(
-                    session_id=session_id,
-                    sender=sender,
-                    item_type="artifact",
-                    summary=f"[{name}] {summary}",
-                    artifact_path=rel_path,
-                )
-            )
-            await self._emit_board_event(session_id, item)
-            return {"ok": True, "artifact": item.model_dump()}
-
-        if tool_name == "board_invoke_subagent":
-            if self.on_invoke_subagent is None:
-                raise RuntimeError("Subagent delegation is not enabled on this server")
-            caller = str(args.get("caller") or "agent")
-            default_local = self.settings.effective_local_provider if self.settings else "opencode"
-            provider = str(args.get("provider") or default_local)
-            prompt = str(args["prompt"])
-            agent_id = str(args["agent_id"]) if args.get("agent_id") else None
-            role = str(args.get("role") or "subagent")
-            worktree_mode = str(args.get("worktree_mode") or "session_main")
-            wait = bool(args.get("wait", True))
-            default_timeout = 600 if provider == "dsh" else 180
-            timeout_sec = float(args.get("timeout_sec", default_timeout))
-
-            notice = await self.store.add_blackboard_item(
-                BlackboardItem(
-                    session_id=session_id,
-                    sender=caller,
+                    sender=str(result.get("agent_id") or agent_id or provider),
                     item_type="message",
-                    summary=f"Delegated to @{agent_id or provider} ({provider}): {prompt[:240]}",
+                    summary=f"Subagent reply to @{caller}: {str(result['response'])[:320]}",
                 )
             )
-            await self._emit_board_event(session_id, notice)
+            await self._emit_board_event(session_id, done_item)
+        return result
 
-            result = await self.on_invoke_subagent(
-                session_id,
-                caller=caller,
-                provider=provider,
-                prompt=prompt,
-                agent_id=agent_id,
-                role=role,
-                worktree_mode=worktree_mode,
-                wait=wait,
-                timeout_sec=timeout_sec,
+    async def _tool_steer_peer(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.on_steer_peer is None:
+            raise RuntimeError("Peer steering is not enabled on this server")
+        caller = str(args.get("caller") or "agent")
+        agent_id = str(args["agent_id"]).lstrip("@")
+        text = str(args["text"])
+        hard_interrupt = bool(args.get("hard_interrupt", False))
+        wait = bool(args.get("wait", False))
+        target_agent = await self.store.get_agent(session_id, agent_id)
+        target_provider = target_agent.provider if target_agent is not None else ""
+        default_timeout = 600 if target_provider == "dsh" else 180
+        timeout_sec = float(args.get("timeout_sec", default_timeout))
+        notice = await self.store.add_blackboard_item(
+            BlackboardItem(
+                session_id=session_id,
+                sender=caller,
+                item_type="message",
+                summary=f"Steered @{agent_id}: {text[:240]}",
             )
-            if wait and result.get("response"):
-                done_item = await self.store.add_blackboard_item(
-                    BlackboardItem(
-                        session_id=session_id,
-                        sender=str(result.get("agent_id") or agent_id or provider),
-                        item_type="message",
-                        summary=f"Subagent reply to @{caller}: {str(result['response'])[:320]}",
-                    )
-                )
-                await self._emit_board_event(session_id, done_item)
-            return result
+        )
+        await self._emit_board_event(session_id, notice)
+        return await self.on_steer_peer(
+            session_id,
+            agent_id=agent_id,
+            text=text,
+            hard_interrupt=hard_interrupt,
+            wait=wait,
+            timeout_sec=timeout_sec,
+        )
 
-        if tool_name == "board_steer_peer":
-            if self.on_steer_peer is None:
-                raise RuntimeError("Peer steering is not enabled on this server")
-            caller = str(args.get("caller") or "agent")
-            agent_id = str(args["agent_id"]).lstrip("@")
-            text = str(args["text"])
-            hard_interrupt = bool(args.get("hard_interrupt", False))
-            wait = bool(args.get("wait", False))
-            default_timeout = 600 if provider == "dsh" else 180
-            timeout_sec = float(args.get("timeout_sec", default_timeout))
-            notice = await self.store.add_blackboard_item(
-                BlackboardItem(
-                    session_id=session_id,
-                    sender=caller,
-                    item_type="message",
-                    summary=f"Steered @{agent_id}: {text[:240]}",
-                )
-            )
-            await self._emit_board_event(session_id, notice)
-            return await self.on_steer_peer(
-                session_id,
-                agent_id=agent_id,
-                text=text,
-                hard_interrupt=hard_interrupt,
-                wait=wait,
-                timeout_sec=timeout_sec,
-            )
+    async def _tool_update_visualize(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.on_update_visualize is None:
+            raise RuntimeError("Visualize maintenance is not enabled on this server")
+        caller = str(args.get("caller") or "agent")
+        title = str(args["title"])
+        mode = str(args.get("mode") or "progress")
+        summary = str(args.get("summary") or f"Updated by @{caller}")
+        html = str(args["html"])
+        assets = args.get("assets")
+        if assets is not None and not isinstance(assets, dict):
+            raise ValueError("assets must be an object mapping relative paths to string contents")
+        return await self.on_update_visualize(
+            session_id,
+            caller=caller,
+            title=title,
+            mode=mode,
+            summary=summary,
+            html=html,
+            assets=assets,
+        )
 
-        if tool_name == "board_update_visualize":
-            if self.on_update_visualize is None:
-                raise RuntimeError("Visualize maintenance is not enabled on this server")
-            caller = str(args.get("caller") or "agent")
-            title = str(args["title"])
-            mode = str(args.get("mode") or "progress")
-            summary = str(args.get("summary") or f"Updated by @{caller}")
-            html = str(args["html"])
-            assets = args.get("assets")
-            if assets is not None and not isinstance(assets, dict):
-                raise ValueError("assets must be an object mapping relative paths to string contents")
-            return await self.on_update_visualize(
-                session_id,
-                caller=caller,
-                title=title,
-                mode=mode,
-                summary=summary,
-                html=html,
-                assets=assets,
-            )
+    async def _tool_read_visualize(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.on_read_visualize is None:
+            raise RuntimeError("Visualize reader is not enabled on this server")
+        version = int(args["version"]) if args.get("version") is not None else None
+        return await self.on_read_visualize(session_id, version=version)
 
-        if tool_name == "board_read_visualize":
-            if self.on_read_visualize is None:
-                raise RuntimeError("Visualize reader is not enabled on this server")
-            version = int(args["version"]) if args.get("version") is not None else None
-            return await self.on_read_visualize(session_id, version=version)
+    async def _tool_schedule_wakeup(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.on_schedule_wakeup is None:
+            raise RuntimeError("Scheduled wakeups are not enabled on this server")
+        repeat_raw = args.get("repeat_interval_seconds")
+        if repeat_raw is not None and int(repeat_raw) < 60:
+            raise ValueError("`repeat_interval_seconds` must be at least 60 seconds via MCP")
+        return await self.on_schedule_wakeup(
+            session_id,
+            caller=args.get("caller"),
+            prompt=str(args["prompt"]),
+            delay_seconds=int(args["delay_seconds"]) if args.get("delay_seconds") is not None else None,
+            run_at=str(args["run_at"]) if args.get("run_at") is not None else None,
+            cron_expr=str(args["cron_expr"]) if args.get("cron_expr") is not None else None,
+            label=str(args.get("label") or ""),
+            repeat_interval_seconds=int(repeat_raw) if repeat_raw is not None else None,
+            max_runs=int(args["max_runs"]) if args.get("max_runs") is not None else None,
+        )
 
-        if tool_name == "board_schedule_wakeup":
-            if self.on_schedule_wakeup is None:
-                raise RuntimeError("Scheduled wakeups are not enabled on this server")
-            repeat_raw = args.get("repeat_interval_seconds")
-            if repeat_raw is not None and int(repeat_raw) < 60:
-                raise ValueError("`repeat_interval_seconds` must be at least 60 seconds via MCP")
-            return await self.on_schedule_wakeup(
-                session_id,
-                caller=args.get("caller"),
-                prompt=str(args["prompt"]),
-                delay_seconds=int(args["delay_seconds"]) if args.get("delay_seconds") is not None else None,
-                run_at=str(args["run_at"]) if args.get("run_at") is not None else None,
-                cron_expr=str(args["cron_expr"]) if args.get("cron_expr") is not None else None,
-                label=str(args.get("label") or ""),
-                repeat_interval_seconds=int(repeat_raw) if repeat_raw is not None else None,
-                max_runs=int(args["max_runs"]) if args.get("max_runs") is not None else None,
-            )
+    async def _tool_list_schedules(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.on_list_schedules is None:
+            raise RuntimeError("Scheduled wakeups are not enabled on this server")
+        return await self.on_list_schedules(
+            session_id, include_inactive=bool(args.get("include_inactive", False))
+        )
 
-        if tool_name == "board_list_schedules":
-            if self.on_list_schedules is None:
-                raise RuntimeError("Scheduled wakeups are not enabled on this server")
-            return await self.on_list_schedules(
-                session_id, include_inactive=bool(args.get("include_inactive", False))
-            )
-
-        if tool_name == "board_cancel_schedule":
-            if self.on_cancel_schedule is None:
-                raise RuntimeError("Scheduled wakeups are not enabled on this server")
-            return await self.on_cancel_schedule(
-                session_id,
-                str(args["schedule_id"]),
-                caller=args.get("caller"),
-            )
-
-        raise ValueError(f"Unknown MCP blackboard tool: {tool_name}")
+    async def _tool_cancel_schedule(self, session_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.on_cancel_schedule is None:
+            raise RuntimeError("Scheduled wakeups are not enabled on this server")
+        return await self.on_cancel_schedule(
+            session_id,
+            str(args["schedule_id"]),
+            caller=args.get("caller"),
+        )
 
     async def _emit_board_event(self, session_id: str, item: BlackboardItem) -> None:
         await self.store.append_event(

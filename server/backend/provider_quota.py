@@ -814,21 +814,14 @@ class ProviderQuotaService:
     # -----------------------------------------------------------------------
 
     def _llama_root_url(self) -> str:
-        url = (self.settings.llama_server_url or "").strip().rstrip("/")
-        if url.endswith("/v1"):
-            return url[:-3]
-        return url
+        return self.settings.llm_root_url or ""
 
     async def _probe_llama_http(self) -> tuple[bool, dict[str, Any] | None, list[dict[str, Any]] | None]:
         if not self.settings.llm_configured:
             return False, None, None
         base = self._llama_root_url()
         v1_url = (self.settings.llama_server_url or "").strip().rstrip("/")
-        headers = (
-            {"Authorization": f"Bearer {self.settings.llama_api_key}"}
-            if self.settings.llama_api_key
-            else None
-        )
+        headers = self.settings.llm_auth_headers() or None
         online = False
         health_service: str | None = None
         health_loaded: bool | None = None

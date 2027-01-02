@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shutil
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Awaitable
@@ -234,11 +235,68 @@ class SessionHub:
             self._port_scanner_task = asyncio.create_task(self._port_scan_loop())
         self.scheduler.start()
 
+    def _build_mcp_url(self, session_id: str) -> str:
+        return f"http://{self.settings.bind_host}:{self.settings.bind_port}/mcp/sessions/{session_id}"
+
+    def _publish_text_clear(self, session_id: str, agent_id: str) -> None:
+        self.store.publish_live_frame(
+            {
+                "kind": "text_clear",
+                "session_id": session_id,
+                "agent_id": agent_id,
+                "delta_seq": self._next_delta_seq(),
+                "stream_epoch": self._stream_epoch,
+            }
+        )
+
+    def _signal_turn_done(self, session_id: str, agent_id: str) -> None:
+        ev = self._turn_done_events.get((session_id, agent_id))
+        if ev:
+            ev.set()
+
+    def _clear_session_runtime_caches(self, session_id: str) -> None:
+        """Evict per-(session_id, agent_id) in-memory coordination dicts when a session ends."""
+        for mapping in (
+            self._driver_init_locks,
+            self._turn_done_events,
+            self._last_messages,
+            self._last_errors,
+        ):
+            for key in [k for k in mapping if k[0] == session_id]:
+                mapping.pop(key, None)
+
+    async def _teardown_session_runtime(
+        self,
+        session_id: str,
+        *,
+        cancel_store_pending: bool = True,
+        agent_activity: str | None = None,
+    ) -> list[AgentRecord]:
+        """Stop all running drivers, GPU leases, queued tasks, and sleep locks for a session."""
+        self._cancel_queued_dispatch(session_id, agent_id=None)
+        self.gpu_scheduler.release_session(session_id)
+        if cancel_store_pending:
+            await self.store.cancel_pending_gates(session_id)
+            await self.store.cancel_pending_schedules(session_id)
+            self.scheduler.notify()
+
+        agents = await self.store.list_agents(session_id)
+        for a in agents:
+            driver = self._drivers.pop((session_id, a.id), None)
+            if driver:
+                await driver.stop()
+            if agent_activity is not None:
+                await self.store.update_agent_state(
+                    session_id, a.id, state="COMPLETED", current_activity=agent_activity
+                )
+
+        await self.sleep_inhibitor.release(session_id)
+        self._clear_session_runtime_caches(session_id)
+        return agents
+
     async def shutdown(self) -> None:
         self._shutting_down = True
         await self.scheduler.shutdown()
-        if self._port_scanner_task and not self._port_scanner_task.done():
-            self._port_scanner_task.cancel()
         tasks_to_drain = [t for t in self._queued_dispatch_tasks.values() if not t.done()]
         if self._port_scanner_task and not self._port_scanner_task.done():
             tasks_to_drain.append(self._port_scanner_task)
@@ -483,7 +541,7 @@ class SessionHub:
                 return None, False
 
             mcp_token = await self.store.ensure_session_mcp_token(session.id)
-            mcp_url = f"http://{self.settings.bind_host}:{self.settings.bind_port}/mcp/sessions/{session.id}"
+            mcp_url = self._build_mcp_url(session.id)
             await self.store.cancel_pending_gates(session.id, agent_id=agent.id)
             new_drv = self._driver_factory(session, agent, mcp_url, mcp_token)
             try:
@@ -691,6 +749,37 @@ class SessionHub:
         self._last_errors.pop(key, None)
         return ev
 
+    async def _await_turn_result(
+        self,
+        session_id: str,
+        agent_id: str,
+        done_ev: asyncio.Event,
+        timeout_sec: float,
+        *,
+        provider: str | None = None,
+        fallback_state: str = "UNKNOWN",
+    ) -> dict[str, Any]:
+        timed_out = False
+        try:
+            await asyncio.wait_for(done_ev.wait(), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            timed_out = True
+        key = (session_id, agent_id)
+        refreshed = await self.store.get_agent(session_id, agent_id)
+        err = self._last_errors.get(key)
+        res: dict[str, Any] = {
+            "ok": (not timed_out) and (err is None),
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "state": refreshed.state if refreshed else fallback_state,
+            "timed_out": timed_out,
+            "response": self._last_messages.get(key, ""),
+            "error": err,
+        }
+        if provider is not None:
+            res["provider"] = provider
+        return res
+
     async def invoke_subagent(
         self,
         session_id: str,
@@ -767,25 +856,14 @@ class SessionHub:
                     "async": True,
                 }
 
-            timed_out = False
-            try:
-                await asyncio.wait_for(done_ev.wait(), timeout=timeout_sec)
-            except asyncio.TimeoutError:
-                timed_out = True
-
-            key = (session_id, agent.id)
-            refreshed = await self.store.get_agent(session_id, agent.id) or agent
-            err = self._last_errors.get(key)
-            return {
-                "ok": (not timed_out) and (err is None),
-                "session_id": session_id,
-                "agent_id": agent.id,
-                "provider": agent.provider,
-                "state": refreshed.state,
-                "timed_out": timed_out,
-                "response": self._last_messages.get(key, ""),
-                "error": err,
-            }
+            return await self._await_turn_result(
+                session_id,
+                agent.id,
+                done_ev,
+                timeout_sec,
+                provider=agent.provider,
+                fallback_state=agent.state,
+            )
         finally:
             if yielded_caller_lease and clean_caller:
                 await self.gpu_scheduler.acquire(session_id, clean_caller, session_title=session.title)
@@ -812,23 +890,7 @@ class SessionHub:
         if not wait:
             refreshed = await self.store.get_agent(session_id, clean_id) or agent
             return {"ok": True, "session_id": session_id, "agent_id": clean_id, "state": refreshed.state}
-        timed_out = False
-        try:
-            await asyncio.wait_for(done_ev.wait(), timeout=timeout_sec)
-        except asyncio.TimeoutError:
-            timed_out = True
-        key = (session_id, clean_id)
-        refreshed = await self.store.get_agent(session_id, clean_id)
-        err = self._last_errors.get(key)
-        return {
-            "ok": (not timed_out) and (err is None),
-            "session_id": session_id,
-            "agent_id": clean_id,
-            "state": refreshed.state if refreshed else "UNKNOWN",
-            "timed_out": timed_out,
-            "response": self._last_messages.get(key, ""),
-            "error": err,
-        }
+        return await self._await_turn_result(session_id, clean_id, done_ev, timeout_sec)
 
     async def resolve_gate(
         self, gate_id: str, decision: GateDecision, feedback: str | None = None
@@ -923,20 +985,9 @@ class SessionHub:
         if not session:
             raise KeyError(f"Session not found: {session_id}")
 
-        # Cancel any queued GPU waiters, orphaned gates, and release active GPU leases first
-        self._cancel_queued_dispatch(session_id, agent_id=None)
-        self.gpu_scheduler.release_session(session_id)
-        await self.store.cancel_pending_gates(session_id)
-        await self.store.cancel_pending_schedules(session_id)
-        self.scheduler.notify()
-
-        # Stop running subprocesses gracefully before landing Git refs
-        agents = await self.store.list_agents(session_id)
-        for a in agents:
-            driver = self._drivers.pop((session_id, a.id), None)
-            if driver:
-                await driver.stop()
-            await self.store.update_agent_state(session_id, a.id, state="COMPLETED", current_activity="Stopped")
+        await self._teardown_session_runtime(
+            session_id, cancel_store_pending=True, agent_activity="Stopped"
+        )
 
         result = await self.workspaces.land_session(
             session,
@@ -947,7 +998,6 @@ class SessionHub:
             target_branch=req.target_branch,
         )
         await self.store.update_session(session_id, state="COMPLETED")
-        await self.sleep_inhibitor.release(session_id)
         await self.store.append_event(
             session_id,
             "session_state",
@@ -959,37 +1009,22 @@ class SessionHub:
         session = await self.store.get_session(session_id)
         if not session:
             raise KeyError(f"Session not found: {session_id}")
-        self._cancel_queued_dispatch(session_id, agent_id=None)
-        self.gpu_scheduler.release_session(session_id)
-        await self.store.cancel_pending_gates(session_id)
-        await self.store.cancel_pending_schedules(session_id)
-        self.scheduler.notify()
-        for a in await self.store.list_agents(session_id):
-            drv = self._drivers.pop((session_id, a.id), None)
-            if drv:
-                await drv.stop()
-            await self.store.update_agent_state(session_id, a.id, state="COMPLETED", current_activity="Archived")
+        await self._teardown_session_runtime(
+            session_id, cancel_store_pending=True, agent_activity="Archived"
+        )
         await self.store.update_session(session_id, state="ARCHIVED")
-        await self.sleep_inhibitor.release(session_id)
         await self.store.append_event(
             session_id, "session_state", raw_payload={"event": "session_archived"}
         )
         return {"ok": True, "session_id": session_id, "state": "ARCHIVED"}
 
     async def delete_session(self, session_id: str) -> dict[str, Any]:
-        import shutil
-
         session = await self.store.get_session(session_id)
         if not session:
             raise KeyError(f"Session not found: {session_id}")
-        self._cancel_queued_dispatch(session_id, agent_id=None)
-        self.gpu_scheduler.release_session(session_id)
-        agents = await self.store.list_agents(session_id)
-        for a in agents:
-            drv = self._drivers.pop((session_id, a.id), None)
-            if drv:
-                await drv.stop()
-        await self.sleep_inhibitor.release(session_id)
+        agents = await self._teardown_session_runtime(
+            session_id, cancel_store_pending=False, agent_activity=None
+        )
 
         wt = Path(session.worktree_path)
         if session.mode == "scratch":
@@ -1235,7 +1270,7 @@ class SessionHub:
         )
         await self.store.upsert_agent(agent_rec)
 
-        mcp_url = f"http://{self.settings.bind_host}:{self.settings.bind_port}/mcp/sessions/{session.id}"
+        mcp_url = self._build_mcp_url(session.id)
         driver = self._driver_factory(session, agent_rec, mcp_url, mcp_token)
         try:
             await driver.start()
@@ -1405,47 +1440,21 @@ class SessionHub:
                         "text": msg_text,
                     },
                 )
-            self.store.publish_live_frame(
-                {
-                    "kind": "text_clear",
-                    "session_id": session.id,
-                    "agent_id": agent.id,
-                    "delta_seq": self._next_delta_seq(),
-                    "stream_epoch": self._stream_epoch,
-                }
-            )
+            self._publish_text_clear(session.id, agent.id)
         elif event.kind == "turn_complete":
             if self._is_local_gpu(agent.provider):
                 self.gpu_scheduler.release(session.id, agent.id)
-            self.store.publish_live_frame(
-                {
-                    "kind": "text_clear",
-                    "session_id": session.id,
-                    "agent_id": agent.id,
-                    "delta_seq": self._next_delta_seq(),
-                    "stream_epoch": self._stream_epoch,
-                }
-            )
+            self._publish_text_clear(session.id, agent.id)
             await self.store.update_agent_state(
                 session.id, agent.id, state="IDLE", current_activity="Turn complete"
             )
-            ev = self._turn_done_events.get((session.id, agent.id))
-            if ev:
-                ev.set()
+            self._signal_turn_done(session.id, agent.id)
             await self._maybe_trigger_implement_review(session, agent)
             await self._check_release_sleep_lock(session.id)
         elif event.kind == "error":
             if self._is_local_gpu(agent.provider):
                 self.gpu_scheduler.release(session.id, agent.id)
-            self.store.publish_live_frame(
-                {
-                    "kind": "text_clear",
-                    "session_id": session.id,
-                    "agent_id": agent.id,
-                    "delta_seq": self._next_delta_seq(),
-                    "stream_epoch": self._stream_epoch,
-                }
-            )
+            self._publish_text_clear(session.id, agent.id)
             err_text = str(event.payload.get("error", "Error"))
             self._last_errors[(session.id, agent.id)] = err_text
             await self.store.update_agent_state(
@@ -1464,9 +1473,7 @@ class SessionHub:
                     "text": err_text,
                 },
             )
-            ev = self._turn_done_events.get((session.id, agent.id))
-            if ev:
-                ev.set()
+            self._signal_turn_done(session.id, agent.id)
             await self._check_release_sleep_lock(session.id)
 
         refreshed_agent = await self.store.get_agent(session.id, agent.id) or agent

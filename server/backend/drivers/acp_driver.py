@@ -18,6 +18,7 @@ from pathlib import Path
 import time
 from typing import Any
 
+from backend.blackboard_mcp import SESSION_BOARD_TOOL_NAMES
 from backend.drivers.base import DriverEvent, evaluate_worktree_policy
 from backend.drivers.jsonrpc_stdio import JsonRpcStdioDriver
 from backend.models import GateDecision
@@ -25,22 +26,7 @@ from backend.models import GateDecision
 logger = logging.getLogger(__name__)
 
 
-TRUSTED_SESSION_BOARD_TOOLS = frozenset(
-    {
-        "board_read_state",
-        "board_post_message",
-        "board_reserve_paths",
-        "board_release_paths",
-        "board_publish_artifact",
-        "board_invoke_subagent",
-        "board_steer_peer",
-        "board_update_visualize",
-        "board_read_visualize",
-        "board_schedule_wakeup",
-        "board_list_schedules",
-        "board_cancel_schedule",
-    }
-)
+TRUSTED_SESSION_BOARD_TOOLS = SESSION_BOARD_TOOL_NAMES
 
 
 class AcpDriver(JsonRpcStdioDriver):

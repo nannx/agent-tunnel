@@ -298,29 +298,16 @@ class PowerManager:
     # -----------------------------------------------------------------------
 
     def _strata_root_url(self) -> str | None:
-        raw = (self.settings.llama_server_url or "").strip().rstrip("/")
-        if not raw:
-            return None
-        if raw.endswith("/v1"):
-            raw = raw[:-3].rstrip("/")
-        return raw
+        return self.settings.llm_root_url
 
     def _is_strata_backend(self) -> bool:
-        return (
-            bool(self.settings.llm_configured)
-            and (self.settings.llm_backend or "").strip().lower() == "strata"
-        )
+        return bool(self.settings.llm_configured and self.settings.is_strata_backend)
 
     def _should_unload_strata_on_sleep(self) -> bool:
         return self._is_strata_backend() and bool(self.settings.power_strata_unload_on_sleep)
 
     def _strata_headers(self, *, json_body: bool = False) -> dict[str, str]:
-        headers: dict[str, str] = {}
-        if json_body:
-            headers["Content-Type"] = "application/json"
-        if self.settings.llama_api_key:
-            headers["Authorization"] = f"Bearer {self.settings.llama_api_key}"
-        return headers
+        return self.settings.llm_auth_headers(json_body=json_body)
 
     async def _probe_strata_loaded(self) -> bool | None:
         root = self._strata_root_url()

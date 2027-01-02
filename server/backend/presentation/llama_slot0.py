@@ -55,16 +55,12 @@ class LlamaSlot0Client:
             await self._client.aclose()
 
     def _strata_health_url(self) -> str | None:
-        raw = (self.settings.llama_server_url or "").strip().rstrip("/")
-        if not raw:
-            return None
-        if raw.endswith("/v1"):
-            raw = raw[:-3].rstrip("/")
-        return f"{raw}/health"
+        root = self.settings.llm_root_url
+        return f"{root}/health" if root else None
 
     async def _is_strata_standby(self) -> bool:
         """Return True when Strata is online in standby (loaded=False), avoiding accidental 70s reloads."""
-        if (self.settings.llm_backend or "").strip().lower() != "strata":
+        if not self.settings.is_strata_backend:
             return False
         now = time.monotonic()
         if self._strata_loaded_cache is not None and (now - self._strata_loaded_cache[0]) < 5.0:
@@ -72,11 +68,7 @@ class LlamaSlot0Client:
         health_url = self._strata_health_url()
         if not health_url:
             return False
-        headers = (
-            {"Authorization": f"Bearer {self.settings.llama_api_key}"}
-            if self.settings.llama_api_key
-            else None
-        )
+        headers = self.settings.llm_auth_headers() or None
         try:
             resp = await self._client.get(health_url, headers=headers, timeout=2.0)
             if resp.status_code == 200:
@@ -104,7 +96,7 @@ class LlamaSlot0Client:
             return None
 
         schema_json = schema_cls.model_json_schema()
-        is_strata = (self.settings.llm_backend or "").strip().lower() == "strata"
+        is_strata = self.settings.is_strata_backend
         system_prompt = SLOT0_SYSTEM_PROMPT
         if is_strata:
             system_prompt = (
@@ -150,9 +142,7 @@ class LlamaSlot0Client:
 
         assert self.settings.llama_server_url is not None
         url = f"{self.settings.llama_server_url.rstrip('/')}/chat/completions"
-        headers: dict[str, str] = {}
-        if self.settings.llama_api_key:
-            headers["Authorization"] = f"Bearer {self.settings.llama_api_key}"
+        headers = self.settings.llm_auth_headers()
 
         async with self._slot_sem:
             try:

@@ -3,6 +3,12 @@ import { apiUrl, wsUrl } from '../config';
 import { mergeChatEntries } from '../utils/chatOrder';
 import { eventToDecisionChips } from '../utils/decisionChips';
 import {
+  eventToChatEntry,
+  eventToVisualizationMeta,
+  parseWorkerStateFrame,
+  stagedFrameToChatEntry,
+} from './eventParser';
+import {
   applyTextClear,
   applyTextDelta,
   clearAgentStreaming,
@@ -14,7 +20,6 @@ import type {
   ChatEntry,
   DecisionChipsState,
   DesktopWakeState,
-  DiffFileEntry,
   EventRecord,
   FleetSnapshot,
   GatewayStatus,
@@ -31,88 +36,6 @@ import {
 } from './wakeController';
 
 const SEQ_STORAGE_KEY = 'agent_tunnel_last_seq';
-
-function parseWorkerStateFrame(msg: Record<string, unknown>): GatewayStatus {
-  return {
-    enabled: typeof msg.enabled === 'boolean' ? msg.enabled : true,
-    worker_state: String(msg.worker_state || msg.state || 'online') as GatewayStatus['worker_state'],
-    worker_last_seen_at:
-      typeof msg.worker_last_seen_at === 'number'
-        ? msg.worker_last_seen_at
-        : typeof msg.last_seen_at === 'number'
-          ? msg.last_seen_at
-          : null,
-    wake_elapsed_sec: Number(msg.wake_elapsed_sec || 0),
-    queued_commands: Number(msg.queued_commands || 0),
-    wake_on_app_open: Boolean(msg.wake_on_app_open),
-    next_wake_at: typeof msg.next_wake_at === 'number' ? msg.next_wake_at : null,
-    total_wakes: typeof msg.total_wakes === 'number' ? msg.total_wakes : undefined,
-    last_wake_at: typeof msg.last_wake_at === 'number' ? msg.last_wake_at : null,
-  };
-}
-
-function eventToChatEntry(ev: EventRecord): ChatEntry | null {
-  if (ev.kind === 'chat_entry' && ev.raw_payload) {
-    const p = ev.raw_payload;
-    const et = String(p.entry_type || '');
-    if (
-      et === 'user_prompt' ||
-      et === 'agent_message' ||
-      et === 'tool_step' ||
-      et === 'diff' ||
-      et === 'error'
-    ) {
-      const evExtra = ev as unknown as Record<string, unknown>;
-      const deliveryState = (p.delivery_state ?? evExtra.delivery_state) as
-        | ChatEntry['delivery_state']
-        | undefined;
-      const commandId =
-        typeof p.command_id === 'string'
-          ? p.command_id
-          : typeof evExtra.command_id === 'string'
-            ? evExtra.command_id
-            : undefined;
-      return {
-        seq_id: ev.seq_id,
-        session_id: ev.session_id,
-        agent_id: String(ev.agent_id || (et === 'user_prompt' ? 'user' : 'agent')),
-        entry_type: et,
-        text: typeof p.text === 'string' ? p.text : undefined,
-        target: typeof p.target === 'string' ? p.target : undefined,
-        is_initial: Boolean(p.is_initial),
-        is_scheduled: Boolean(p.is_scheduled),
-        schedule_id: typeof p.schedule_id === 'string' ? p.schedule_id : undefined,
-        schedule_label: typeof p.schedule_label === 'string' ? p.schedule_label : undefined,
-        hard_interrupt: Boolean(p.hard_interrupt),
-        provider: typeof p.provider === 'string' ? p.provider : undefined,
-        name: typeof p.name === 'string' ? p.name : undefined,
-        label: typeof p.label === 'string' ? p.label : undefined,
-        preview: typeof p.preview === 'string' ? p.preview : undefined,
-        files: Array.isArray(p.files) ? (p.files as DiffFileEntry[]) : undefined,
-        created_at: ev.created_at,
-        optimistic: Boolean(p.optimistic ?? evExtra.optimistic),
-        delivery_state: deliveryState,
-        command_id: commandId,
-      };
-    }
-  }
-  if (ev.kind === 'board_event' && ev.raw_payload && typeof ev.raw_payload.summary === 'string') {
-    const summary = String(ev.raw_payload.summary);
-    // Avoid duplicating user goal/pivot notes that already appear as user_prompt bubbles
-    if (summary.startsWith('Session Goal:') || summary.startsWith('[@session pivot]')) {
-      return null;
-    }
-    return {
-      seq_id: ev.seq_id,
-      session_id: ev.session_id,
-      agent_id: String(ev.raw_payload.sender || ev.agent_id || 'board'),
-      entry_type: 'board',
-      text: summary,
-      created_at: ev.created_at,
-    };
-  }
-  return null;
-}
 
 export function useEventStream() {
   const [decisionChipsBySession, setDecisionChipsBySession] = useState<
@@ -458,23 +381,12 @@ export function useEventStream() {
             return;
           }
           if (msg.kind === 'staged_chat') {
-            const cmd = msg.command || {};
-            const sid = String(msg.session_id || cmd.session_id || '');
-            if (sid) {
-              const entry: ChatEntry = {
-                seq_id: typeof cmd.id === 'number' ? -cmd.id : -Date.now(),
-                session_id: sid,
-                agent_id: 'user',
-                entry_type: 'user_prompt',
-                target: typeof cmd.body?.target === 'string' ? cmd.body.target : msg.target || '@session',
-                text: typeof cmd.body?.text === 'string' ? cmd.body.text : msg.text || '',
-                hard_interrupt: Boolean(cmd.body?.hard_interrupt),
-                created_at: Date.now() / 1000,
-                optimistic: true,
-                delivery_state: 'queued',
-                command_id: cmd.idempotency_key || msg.command_id,
-              };
-              setChatBySession((prev) => ({ ...prev, [sid]: mergeChatEntries(prev[sid] || [], [entry]) }));
+            const staged = stagedFrameToChatEntry(msg);
+            if (staged) {
+              setChatBySession((prev) => ({
+                ...prev,
+                [staged.sessionId]: mergeChatEntries(prev[staged.sessionId] || [], [staged.entry]),
+              }));
             }
             return;
           }
@@ -605,21 +517,11 @@ export function useEventStream() {
               setStreamingState((prev) => clearAgentStreaming(prev, ev.session_id, ce.agent_id));
             }
           }
-          if (ev.kind === 'visualize_updated' && ev.raw_payload) {
-            const meta: VisualizationMeta = {
-              session_id: ev.session_id,
-              version: Number(ev.raw_payload.version || 1),
-              title: String(ev.raw_payload.title || 'Visualize'),
-              mode: ev.raw_payload.mode === 'report' ? 'report' : 'progress',
-              author: String(ev.raw_payload.author || 'snapshot'),
-              summary: String(ev.raw_payload.summary || ''),
-              commit_sha: typeof ev.raw_payload.commit_sha === 'string' ? ev.raw_payload.commit_sha : null,
-              files: Array.isArray(ev.raw_payload.files) ? (ev.raw_payload.files as string[]) : undefined,
-              created_at: Number(ev.raw_payload.created_at || ev.created_at),
-            };
+          const vizMeta = eventToVisualizationMeta(ev);
+          if (vizMeta) {
             setVisualizationsBySession((prev) => {
-              const list = (prev[ev.session_id] || []).filter((v) => v.version !== meta.version);
-              return { ...prev, [ev.session_id]: [meta, ...list].sort((a, b) => b.version - a.version) };
+              const list = (prev[ev.session_id] || []).filter((v) => v.version !== vizMeta.version);
+              return { ...prev, [ev.session_id]: [vizMeta, ...list].sort((a, b) => b.version - a.version) };
             });
           }
           if (ev.kind === 'gate_state' || ev.kind === 'session_state' || ev.kind === 'chat_entry') {

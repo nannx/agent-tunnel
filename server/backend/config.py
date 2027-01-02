@@ -274,6 +274,30 @@ class Settings(BaseSettings):
         return bool(self.llama_server_url and self.llama_server_url.strip())
 
     @property
+    def is_strata_backend(self) -> bool:
+        """True when `[llm].backend` is configured for Strata."""
+        return (self.llm_backend or "").strip().lower() == "strata"
+
+    @property
+    def llm_root_url(self) -> str | None:
+        """Base HTTP URL for non-`/v1` LLM lifecycle/health endpoints (`/health`, `/props`, `/unload`, `/load`)."""
+        raw = (self.llama_server_url or "").strip().rstrip("/")
+        if not raw:
+            return None
+        if raw.endswith("/v1"):
+            raw = raw[:-3].rstrip("/")
+        return raw
+
+    def llm_auth_headers(self, *, json_body: bool = False) -> dict[str, str]:
+        """Standard headers for calling the configured local/external LLM HTTP endpoint."""
+        headers: dict[str, str] = {}
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        if self.llama_api_key:
+            headers["Authorization"] = f"Bearer {self.llama_api_key}"
+        return headers
+
+    @property
     def local_agent_id(self) -> str:
         """Chat/agent id for the local-GPU worker (``@qwen4`` / ``@glimmer`` …)."""
         return local_agent_id_for_model(self.llama_model_name)
@@ -305,7 +329,7 @@ class Settings(BaseSettings):
         """
         if self.llama_slot0_visualize_enabled is not None:
             return bool(self.llama_slot0_visualize_enabled)
-        if (self.llm_backend or "").strip().lower() == "strata" and not self.llama_slot_isolation:
+        if self.is_strata_backend and not self.llama_slot_isolation:
             return False
         return True
 
