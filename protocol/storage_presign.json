@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agent-tunnel Storage Tier HMAC-SHA256 Presign Contract",
+  "description": "Canonical stateless HMAC-SHA256 URL signing specification shared by storage/ (Rust), gateway/ (Rust & Python), and server/ (Python).",
+  "version": "1.0.0",
+  "constants": {
+    "algorithm": "HMAC-SHA256",
+    "signature_encoding": "lowercase-hex",
+    "canonical_separator": "\n",
+    "canonical_fields": ["method", "path", "exp", "max_bytes", "ct", "disp", "fn"],
+    "buckets": ["in", "out", "derived"],
+    "default_chunk_bytes": 4194304,
+    "single_put_max_bytes": 16777216,
+    "default_presign_ttl_sec": 3600,
+    "admin_token_header": "X-Storage-Token",
+    "safe_inline_mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "image/gif",
+      "image/avif",
+      "video/mp4",
+      "video/webm",
+      "video/quicktime",
+      "audio/mpeg",
+      "audio/ogg",
+      "audio/wav",
+      "audio/mp4",
+      "audio/webm",
+      "application/pdf"
+    ]
+  },
+  "golden_vectors": {
+    "secret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "cases": [
+      {
+        "name": "single_put_upload",
+        "method": "PUT",
+        "path": "/v1/blobs/sess_abc12345/in/med_0123456789ab",
+        "exp": 1800000000,
+        "max_bytes": 16777216,
+        "ct": "",
+        "disp": "",
+        "fn": "",
+        "canonical": "PUT\n/v1/blobs/sess_abc12345/in/med_0123456789ab\n1800000000\n16777216\n\n\n",
+        "sig": "7bd53e29cb3d05f5fe2bd7b79f7844cd96a647fe1ed191bf3fd228f4af75258a"
+      },
+      {
+        "name": "resumable_patch_chunk",
+        "method": "PATCH",
+        "path": "/v1/uploads/sess_abc12345/in/med_fedcba987654",
+        "exp": 1800003600,
+        "max_bytes": 524288000,
+        "ct": "",
+        "disp": "",
+        "fn": "",
+        "canonical": "PATCH\n/v1/uploads/sess_abc12345/in/med_fedcba987654\n1800003600\n524288000\n\n\n",
+        "sig": "2bf209f25b89cd0938a60e206fe118c0b6d3b9e9ae306b769f3fc7c7d7da47d1"
+      },
+      {
+        "name": "inline_video_stream",
+        "method": "GET",
+        "path": "/v1/blobs/sess_abc12345/derived/med_fedcba987654.web",
+        "exp": 1800003600,
+        "max_bytes": 0,
+        "ct": "video/mp4",
+        "disp": "inline",
+        "fn": "demo.mp4",
+        "canonical": "GET\n/v1/blobs/sess_abc12345/derived/med_fedcba987654.web\n1800003600\n\nvideo/mp4\ninline\ndemo.mp4",
+        "sig": "4193b9e6e743c965111241cd36f7d6dff4902c45f0e5b2fbbaaa1052b3495c79"
+      },
+      {
+        "name": "attachment_download",
+        "method": "GET",
+        "path": "/v1/blobs/sess_abc12345/out/med_999988887777",
+        "exp": 1800003600,
+        "max_bytes": 0,
+        "ct": "image/svg+xml",
+        "disp": "attachment",
+        "fn": "diagram.svg",
+        "canonical": "GET\n/v1/blobs/sess_abc12345/out/med_999988887777\n1800003600\n\nimage/svg+xml\nattachment\ndiagram.svg",
+        "sig": "d3c0c031a82d425398c5cc085b2eb2a0f233a96f5b53f0dfa70da81b92975a8f"
+      }
+    ]
+  }
+}

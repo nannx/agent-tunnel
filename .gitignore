@@ -5,6 +5,7 @@ __pycache__/
 .coverage
 htmlcov/
 .state/
+.state.pre-xdg*/
 *.db
 *.db-wal
 *.db-shm
@@ -18,8 +19,10 @@ agent-tunnel.toml
 client/public/runtime-config.json
 server/.venv/
 server/.state/
+.state.pre-xdg*/
 client/node_modules/
 client/dist/
 gateway/rust/target/
+storage/target/
 *.tsbuildinfo
 .DS_Store
